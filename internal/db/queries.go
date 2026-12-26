@@ -61,7 +61,6 @@ func (d *DB) UpsertUser(ctx context.Context, sub, email, displayName string) (*U
 		ON CONFLICT(oidc_sub) DO UPDATE SET
 			email         = excluded.email,
 			display_name  = excluded.display_name,
-			is_active = TRUE,
 			updated_at    = excluded.updated_at,
 			last_login_at = excluded.last_login_at
 	`, newID(), sub, email, displayName, now, now, now)
@@ -84,6 +83,18 @@ func (d *DB) ListUsers(ctx context.Context) ([]*User, error) {
 }
 
 // SetUserAdmin sets the is_admin flag. Uses 1/0 explicitly for SQLite compatibility.
+// SetUserActive enables or disables a user account.
+func (d *DB) SetUserActive(ctx context.Context, userID string, active bool) error {
+	res, err := d.sql.ExecContext(ctx, `UPDATE users SET is_active = $1, updated_at = NOW() WHERE id = $2`, active, userID)
+	if err != nil {
+		return fmt.Errorf("setting active flag: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("user not found")
+	}
+	return nil
+}
+
 func (d *DB) SetUserAdmin(ctx context.Context, userID string, admin bool) error {
 	result, err := d.sql.ExecContext(ctx,
 		`UPDATE users SET is_admin = $1 WHERE id = $2`, admin, userID)
@@ -621,7 +632,10 @@ func (d *DB) ExtendSession(ctx context.Context, id string, by time.Duration) (*S
 func (d *DB) RevokeSession(ctx context.Context, id, revokedBy string) error {
 	now := time.Now().UTC()
 	_, err := d.sql.ExecContext(ctx, `
-		UPDATE sessions SET status = 'revoked', revoked_at = $1, revoked_by = $2
+		UPDATE sessions SET status = 'revoked', revoked_at = $1,
+		       -- NULL for actors that aren't users (local admins, system), which
+		       -- would otherwise violate the users FK and fail the revoke.
+		       revoked_by = (SELECT id FROM users WHERE id = $2)
 		WHERE id = $3
 	`, now, revokedBy, id)
 	return err
@@ -826,7 +840,8 @@ func (d *DB) WriteAuditLog(ctx context.Context, entry *AuditLog) error {
 	}
 	_, err := d.sql.ExecContext(ctx, `
 		INSERT INTO audit_log (id, user_id, device_id, agent_id, event, metadata, ip_address, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		-- user_id: NULL unless it's a real user (local admins aren't), see RevokeSession.
+		VALUES ($1, (SELECT id FROM users WHERE id = $2), $3, $4, $5, $6, $7, $8)
 		ON CONFLICT DO NOTHING
 	`, entry.ID, entry.UserID, entry.DeviceID, entry.AgentID,
 		entry.Event, entry.Metadata, entry.IPAddress, entry.CreatedAt)

@@ -64,9 +64,7 @@ func EnsureInterface(iface, address string, log *zap.Logger) error {
 		return fmt.Errorf("bringing up %s: %w", iface, err)
 	}
 
-	// Set up NAT masquerade for VPN subnet
-	vpnNet := ipNet.String()
-	ensureIPTables(iface, vpnNet, log)
+	ensureIPTables(iface, log)
 
 	log.Info("WireGuard interface ready",
 		zap.String("iface", iface),
@@ -94,30 +92,18 @@ func getIfaceAddr(iface string) string {
 	return ""
 }
 
-// ensureIPTables sets up forwarding rules for the WireGuard interface.
-// For routed groups: pure IP forwarding, no NAT. Upstream needs a static route.
-// For masqueraded groups: MASQUERADE added so device IPs are hidden behind the
-// agent server's outbound IP, enabling HA/load-balancing without static routes.
-func ensureIPTables(iface string, _ string, log *zap.Logger) {
-	// Always add FORWARD rules
-	fwdRules := [][]string{
-		{"iptables", "-C", "FORWARD", "-i", iface, "-j", "ACCEPT"},
-		{"iptables", "-C", "FORWARD", "-o", iface, "-j", "ACCEPT"},
-	}
-	addRules := [][]string{
-		{"iptables", "-A", "FORWARD", "-i", iface, "-j", "ACCEPT"},
-		{"iptables", "-A", "FORWARD", "-o", iface, "-j", "ACCEPT"},
-	}
-	for i, check := range fwdRules {
-		if run(check...) != nil {
-			if err := run(addRules[i]...); err != nil {
-				log.Warn("adding iptables FORWARD rule", zap.Strings("rule", addRules[i]), zap.Error(err))
-			}
+// ensureIPTables allows return traffic towards the WireGuard interface.
+// Traffic *from* it is filtered by the per-peer ACL chain (ApplyForwardACL),
+// which the reconciler installs on its first pass.
+func ensureIPTables(iface string, log *zap.Logger) {
+	rule := []string{"FORWARD", "-o", iface, "-j", "ACCEPT"}
+	if run(append([]string{"iptables", "-C"}, rule...)...) != nil {
+		if err := run(append([]string{"iptables", "-A"}, rule...)...); err != nil {
+			log.Warn("adding iptables FORWARD rule", zap.Strings("rule", rule), zap.Error(err))
 		}
 	}
 	log.Info("WireGuard forwarding rules in place", zap.String("iface", iface))
 }
-
 
 func run(args ...string) error {
 	cmd := exec.Command(args[0], args[1:]...)

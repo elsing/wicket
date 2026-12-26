@@ -31,10 +31,69 @@ variable always overrides whatever is in the file:
 be at least 32 bytes — `Validate()` rejects shorter values. Generate them with
 `openssl rand -hex 32`.
 
+## Behind a reverse proxy: `server.trusted_proxies`
+
+Wicket uses the client IP for rate limiting (including the local-admin
+login limit), audit logs, and OIDC callback URLs (`X-Forwarded-Host` /
+`-Proto`). Forwarded headers are honoured **only** from addresses listed in
+`server.trusted_proxies`; from anyone else they're stripped, so a client
+connecting directly can't spoof its IP or host.
+
+List the IP (or CIDR) your proxy connects to Wicket *from*, as Wicket sees
+it: `127.0.0.1` for a proxy on the same host, the Docker bridge range for a
+containerised proxy, the tunnel address for a remote one. If it's wrong,
+Wicket logs `ignoring X-Forwarded-For/X-Real-IP from untrusted <ip>` once
+at startup traffic, and every user appears as the proxy's IP (so all of
+them share one rate-limit bucket). With several proxies in a chain, list
+them all: the client is the rightmost `X-Forwarded-For` hop that isn't a
+trusted proxy.
+
+## Access control
+
+Group routes are enforced on the server by a per-device iptables chain
+(`WICKET-<interface>`), rebuilt on every reconcile pass and immediately
+after route changes. A client's `.conf` `AllowedIPs` only affects what it
+routes into the tunnel; editing it gains nothing. VPN clients can't reach
+each other. Agents enforce the same rules on their own hosts; see
+[agents.md](agents.md#access-control-and-forwarding).
+
+What the ACL does **not** cover is the Wicket host itself (`INPUT`):
+every VPN client can reach services listening on the server's VPN address,
+the admin portal included if `admin.bind_addr` is that address. Bind
+anything that VPN users shouldn't reach to `127.0.0.1`.
+
+## Disabling users
+
+**Users → Disable** in the admin portal immediately revokes all of the
+user's VPN sessions, blocks portal and admin logins, and stops auto-renew
+and always-connected sessions from being restored. Logging in through the
+IdP doesn't re-enable the account; only **Enable** does. Disable users here
+as well as in the IdP: disabling them only in the IdP leaves existing VPN
+sessions running until they expire.
+
+## Browser protections
+
+Both portals:
+
+- reject cross-site state-changing requests (CSRF), using Go's
+  `http.CrossOriginProtection` (`Sec-Fetch-Site` / `Origin` checks).
+  Requests from sibling subdomains are rejected too, which `SameSite`
+  cookies alone don't cover;
+- accept browser WebSockets only from their own host or the configured
+  `server.external_url` / `admin.external_url`;
+- send a Content-Security-Policy that allows first-party scripts only
+  (htmx and qrcodejs are served from `/static`, not a CDN), plus
+  `X-Frame-Options: DENY`.
+
+If your proxy rewrites the `Host` header, make sure `external_url`s match
+what browsers use, or POSTs will be rejected with 403.
+
 ## Admin portal is intentionally locked down
 
-`admin.bind_addr` is validated at startup to reject anything starting with
-`0.0.0.0` — the admin portal must only ever be reachable from the host or
+`admin.bind_addr` must be a loopback or private address (`127.0.0.1`,
+`localhost`, `::1`, or an RFC 1918 address such as the VPN address).
+`0.0.0.0`, `[::]`, a bare `:9090` and public IPs are rejected at startup —
+the admin portal must only ever be reachable from the host or
 over the VPN itself, never the public internet. If you need remote admin
 access, put it behind the VPN (a group with `is_public: true` covers this)
 or an SSH tunnel, not a public reverse-proxy route.
@@ -75,7 +134,9 @@ secret doesn't compromise the other.
 only — they're brute-force protection in front of OIDC, not a general API
 rate limiter. `allow_portal_session_extension` controls whether a still-valid
 portal session can extend a VPN session without forcing a full OIDC
-re-auth; turn it off if you want every extension to re-verify identity.
+re-auth. Turned off, **Extend** only works within 5 minutes of logging in;
+otherwise the portal sends the user to log in again first. It also stops
+auto-renew on login.
 
 ## Metrics section
 

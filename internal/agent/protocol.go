@@ -33,7 +33,8 @@ type Envelope struct {
 type PeerConfig struct {
 	PublicKey  string    `json:"public_key"`
 	AssignedIP string    `json:"assigned_ip"` // /32 host route
-	AllowedIPs []string  `json:"allowed_ips"` // what the peer can route
+	AllowedIPs []string  `json:"allowed_ips"` // destinations the peer may reach (enforced by the agent's ACL)
+	ExcludedIPs []string `json:"excluded_ips,omitempty"` // if set: may reach everything except these
 	DeviceID   string    `json:"device_id"`
 	DeviceName string    `json:"device_name,omitempty"`
 	ExpiresAt  time.Time `json:"expires_at,omitempty"` // zero = no expiry (e.g. server-local peers)

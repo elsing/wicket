@@ -53,11 +53,13 @@ services:
     container_name: wicket-db
     restart: always
     ports:
-      - "5432:5432"
+      # Loopback only: Wicket uses host networking and connects via localhost.
+      # Never publish Postgres on all interfaces.
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: wicket
       POSTGRES_USER: wicket
-      POSTGRES_PASSWORD: yourpassword
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
 

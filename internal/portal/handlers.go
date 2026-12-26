@@ -3,12 +3,10 @@ package portal
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	_ "embed"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -18,8 +16,6 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/httprate"
 	"go.uber.org/zap"
-
-	qrcode "github.com/skip2/go-qrcode"
 
 	agenthub "github.com/wicket-vpn/wicket/internal/agent"
 	"github.com/wicket-vpn/wicket/internal/config"
@@ -32,6 +28,10 @@ import (
 var agentInstallScript []byte
 
 const (
+	// freshLoginWindow is how recent a login must be to extend a VPN session
+	// when security.allow_portal_session_extension is false.
+	freshLoginWindow = 5 * time.Minute
+
 	oidcStateCookie = "wicket_oidc_state"
 	oidcStateTTL    = 10 * time.Minute
 )
@@ -69,8 +69,10 @@ func NewHandler(
 	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.RealIP)
+	r.Use(RealIP(ParseTrustedProxies(cfg.Server.TrustedProxies)))
 	r.Use(middleware.RequestID)
+	r.Use(SecurityHeaders)
+	r.Use(CrossOriginProtection(cfg))
 	r.Use(middleware.Recoverer)
 	r.Use(httprate.LimitByIP(
 		cfg.Security.RateLimitRequests,
@@ -87,7 +89,9 @@ func NewHandler(
 	// Serves the wicket-agent binary and a ready-to-run install script.
 	r.With(httprate.LimitByIP(10, time.Minute)).Get("/agent/download", h.handleAgentDownload)
 	r.With(httprate.LimitByIP(10, time.Minute)).Get("/agent/install.sh", h.handleAgentInstallScript)
-	r.Get("/agent/connect", h.handleAgentConnect) // token auth via Bearer header
+	// Token auth via Bearer header. Rate-limited: legacy tokens cost a bcrypt
+	// check per active agent. Reconnecting agents retry every 10s (6/min).
+	r.With(httprate.LimitByIP(30, time.Minute)).Get("/agent/connect", h.handleAgentConnect)
 	r.Get("/auth/login", h.handleLogin)
 	r.Get("/auth/callback", h.handleCallback)
 	r.Post("/auth/logout", h.handleLogout)
@@ -112,7 +116,6 @@ func NewHandler(
 		r.Post("/devices/{deviceID}/auto-renew", h.handleSetAutoRenew)
 		r.Post("/devices/{deviceID}/regenerate", h.handleRegenerateDevice)
 		r.Delete("/devices/{deviceID}", h.handleDeleteDevice)
-		r.Get("/devices/{deviceID}/qr", h.handleDeviceQR)
 
 		r.Post("/sessions", h.handleActivateSession)
 		r.Post("/sessions/group/{groupID}", h.handleActivateGroupSessions)
@@ -276,7 +279,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	if next := r.URL.Query().Get("next"); next != "" && strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
+	if next := r.URL.Query().Get("next"); SafeNext(next) {
 		http.SetCookie(w, &http.Cookie{
 			Name:     "wicket_next",
 			Value:    next,
@@ -316,6 +319,10 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Use background context so a browser redirect/cancel does not abort the DB write.
 	result, err := h.svc.HandleLogin(context.Background(), claims.Sub, claims.Email, claims.Name, clientIP(r))
+	if errors.Is(err, core.ErrUserDisabled) {
+		http.Error(w, "your account has been disabled — contact an administrator", http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		h.log.Error("handling login", zap.String("email", claims.Email), zap.Error(err))
 		http.Error(w, "login failed", http.StatusInternalServerError)
@@ -333,7 +340,7 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check for a preserved next= destination from before the OIDC round-trip.
-	if nextCookie, err := r.Cookie("wicket_next"); err == nil && nextCookie.Value != "" {
+	if nextCookie, err := r.Cookie("wicket_next"); err == nil && SafeNext(nextCookie.Value) {
 		// Clear the cookie.
 		http.SetCookie(w, &http.Cookie{
 			Name: "wicket_next", Value: "", Path: "/auth", MaxAge: -1,
@@ -455,34 +462,6 @@ func (h *Handler) handleSetAutoRenew(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) handleDeviceQR(w http.ResponseWriter, r *http.Request) {
-	session := SessionFromContext(r.Context())
-	_ = session
-
-	configB64 := r.URL.Query().Get("c")
-	if configB64 == "" {
-		http.Error(w, "no config provided", http.StatusBadRequest)
-		return
-	}
-
-	configBytes, err := base64.RawURLEncoding.DecodeString(configB64)
-	if err != nil {
-		http.Error(w, "invalid config", http.StatusBadRequest)
-		return
-	}
-
-	png, err := qrcode.Encode(string(configBytes), qrcode.Medium, 256)
-	if err != nil {
-		h.log.Error("generating QR code", zap.Error(err))
-		http.Error(w, "qr generation failed", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Write(png) //nolint:errcheck
-}
-
 func (h *Handler) handleRegenerateDevice(w http.ResponseWriter, r *http.Request) {
 	session := SessionFromContext(r.Context())
 	deviceID := chi.URLParam(r, "deviceID")
@@ -566,6 +545,14 @@ func (h *Handler) handleExtendSession(w http.ResponseWriter, r *http.Request) {
 	userSession := SessionFromContext(r.Context())
 	sessionID := chi.URLParam(r, "sessionID")
 
+	// With allow_portal_session_extension off, extending needs a fresh OIDC
+	// login rather than just a still-valid portal cookie.
+	if !h.cfg.Security.AllowPortalSessionExtension && time.Since(userSession.CreatedAt) > freshLoginWindow {
+		w.Header().Set("HX-Redirect", "/auth/login")
+		http.Error(w, "please log in again to extend this session", http.StatusUnauthorized)
+		return
+	}
+
 	extended, err := h.svc.ExtendSession(r.Context(), sessionID, userSession.UserID, clientIP(r))
 	if err != nil {
 		h.log.Warn("extending session", zap.Error(err))
@@ -633,23 +620,4 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-func clientIP(r *http.Request) string {
-	// X-Real-IP is set by Nginx/Traefik to the single real client IP.
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return strings.TrimSpace(ip)
-	}
-	// X-Forwarded-For may be a comma-separated chain: client, proxy1, proxy2
-	// Take only the first (leftmost) value which is the original client.
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if idx := strings.Index(xff, ","); idx != -1 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return strings.TrimSpace(xff)
-	}
-	// Fall back to direct connection IP, strip port if present.
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
+func clientIP(r *http.Request) string { return ClientIP(r) }

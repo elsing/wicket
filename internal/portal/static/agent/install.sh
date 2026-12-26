@@ -15,6 +15,7 @@ INSTALL_DIR="/usr/local/bin"
 SERVICE_NAME="wicket-agent"
 KEY_FILE="/etc/wicket-agent.key"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+ENV_FILE="/etc/wicket-agent.env"
 
 info()    { echo "[wicket-agent] $*"; }
 warning() { echo "[WARN] $*"; }
@@ -40,6 +41,11 @@ if [ -f "${BIN}" ]; then
     fi
 fi
 
+# The agent enforces per-device route access with iptables; without it every
+# VPN client could reach everything this host can.
+command -v iptables-restore >/dev/null 2>&1 \
+    || error "iptables is required (e.g. apt install iptables), then re-run this script"
+
 # ── Download binary (skipped if a working one exists and is unconfigured) ─────
 case "$(uname -m)" in
     x86_64|amd64)  ARCH=amd64 ;;
@@ -63,6 +69,25 @@ fi
 
 # Plain update of an existing service: just restart
 if [ "${ALREADY_INSTALLED}" = "true" ] && [ -f "${SERVICE_FILE}" ] && [ "${RECONFIGURE}" = "false" ]; then
+    # Older installs put the token and private key in ExecStart, where any local
+    # user can read them via ps. Move them into a root-only EnvironmentFile.
+    if grep -q -- ' -token ' "${SERVICE_FILE}"; then
+        info "Moving secrets out of the service command line into ${ENV_FILE}..."
+        OLD_TOKEN=$(sed -n 's/.* -token \([^ ]*\).*/\1/p' "${SERVICE_FILE}")
+        OLD_KEY=$(sed -n 's/.* -private-key \([^ ]*\).*/\1/p' "${SERVICE_FILE}")
+        (umask 177; printf 'WICKET_AGENT_TOKEN=%s\nWICKET_AGENT_PRIVATE_KEY=%s\n' "${OLD_TOKEN}" "${OLD_KEY}" > "${ENV_FILE}")
+        sed -i -E 's/ -token [^ ]+//; s/ -private-key [^ ]+//' "${SERVICE_FILE}"
+        grep -q '^EnvironmentFile=' "${SERVICE_FILE}" || sed -i "s|^\[Service\]|[Service]\nEnvironmentFile=${ENV_FILE}|" "${SERVICE_FILE}"
+        chmod 600 "${SERVICE_FILE}"
+        systemctl daemon-reload
+    fi
+    # Newer agents refuse plain ws:// unless told otherwise; keep existing
+    # ws:// installs running, but say so.
+    if grep -q -- '-server ws://' "${SERVICE_FILE}" && ! grep -q -- '-allow-insecure' "${SERVICE_FILE}"; then
+        warning "This agent connects over plain ws:// (token and WireGuard key unencrypted). Keeping it working with -allow-insecure; switch to wss:// by re-running and answering n."
+        sed -i -E 's|^(ExecStart=.*)$|\1 -allow-insecure|' "${SERVICE_FILE}"
+        systemctl daemon-reload
+    fi
     info "Restarting service with updated binary..."
     systemctl restart "${SERVICE_NAME}"
     info "Done. Logs: journalctl -u ${SERVICE_NAME} -f"
@@ -108,10 +133,25 @@ if [ -z "${WG_PORT:-}" ]; then
     WG_PORT="${WG_PORT:-51820}"
 fi
 
+INSECURE_FLAG=""
+if [[ "${WICKET_SERVER}" == ws://* ]]; then
+    warning "${WICKET_SERVER} is plain ws://: the agent token and WireGuard private key will be sent unencrypted."
+    if [ -z "${ALLOW_INSECURE:-}" ]; then
+        exec < /dev/tty
+        read -rp "Continue anyway? [y/N]: " ALLOW_INSECURE
+    fi
+    [[ "${ALLOW_INSECURE}" =~ ^[Yy] ]] || error "Aborted. Use a wss:// URL."
+    INSECURE_FLAG=" -allow-insecure"
+fi
+
 # ── Save private key ───────────────────────────────────────────────────────────
 echo "${PRIVATE_KEY}" > "${KEY_FILE}"
 chmod 600 "${KEY_FILE}"
 info "Private key saved to ${KEY_FILE}"
+
+# ── Secrets file (root-only; keeps secrets out of the process arguments) ──────
+(umask 177; printf 'WICKET_AGENT_TOKEN=%s\nWICKET_AGENT_PRIVATE_KEY=%s\n' "${AGENT_TOKEN}" "${PRIVATE_KEY}" > "${ENV_FILE}")
+chmod 600 "${ENV_FILE}"
 
 # ── Create systemd service ─────────────────────────────────────────────────────
 info "Creating systemd service..."
@@ -123,7 +163,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${INSTALL_DIR}/wicket-agent -server ${WICKET_SERVER} -token ${AGENT_TOKEN} -interface ${WG_IFACE} -listen-port ${WG_PORT} -private-key ${PRIVATE_KEY}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${INSTALL_DIR}/wicket-agent -server ${WICKET_SERVER} -interface ${WG_IFACE} -listen-port ${WG_PORT}${INSECURE_FLAG}
 Restart=always
 RestartSec=10
 
@@ -135,7 +176,7 @@ chmod 600 "${SERVICE_FILE}"
 
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"
-systemctl start "${SERVICE_NAME}"
+systemctl restart "${SERVICE_NAME}"
 
 echo ""
 info "wicket-agent installed and running!"

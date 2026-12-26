@@ -44,6 +44,10 @@ Wicket ships two binaries:
   - restores sessions for `always_connected` devices that have lapsed
     (`restoreAlwaysConnectedSessions` — recovery after reboots, revocations,
     or expiry is automatic within one reconcile interval)
+  - rebuilds the forwarding ACL chain (`WICKET-<iface>`) from every approved,
+    active device of an active user and its routes (`applyForwardACL`)
+  - removes peers of disabled users (`users.is_active = FALSE`); those users'
+    devices are never re-added or restored
   - samples per-peer metrics (including source IP) into `metric_snapshots`
   - prunes metrics older than `metrics.retention_days`
 - **`socketServer`** (`socket_commands.go`) — the Unix socket the `wicket` CLI
@@ -59,10 +63,14 @@ Wicket ships two binaries:
   default set of **Routes**. Devices and users inherit their group's policy.
   A group can be `is_public` (selectable by any authenticated user) or
   restricted via `UserGroup` membership.
-- **Route** — a named CIDR pushed to clients as an `AllowedIPs` entry
-  (`is_excluded` flags an "exclude this from the default route" entry rather
-  than a route to add). A **DeviceRoute** override on a device *replaces*,
-  rather than extends, its group's routes.
+- **Route** — a named CIDR a device may reach. It's written into the client
+  config's `AllowedIPs` (so the client routes it into the tunnel) and,
+  separately, **enforced** by the forwarding ACL (`wireguard.ApplyForwardACL`)
+  on the core and on agents. The client-side `AllowedIPs` is not a security
+  boundary. `is_excluded` flags an "everything except this" entry rather
+  than a route to add. A **DeviceRoute** override on a device *replaces*,
+  rather than extends, its group's routes. Server-side WireGuard peers get
+  only the device's `/32`, never its routes.
 - **Device** — a WireGuard peer belonging to a user. The keypair is generated
   server-side; the private key is returned once in the downloadable config
   and never persisted (`config_downloaded` is a one-time-download guard).
@@ -117,7 +125,7 @@ authenticate with a bearer token, and exchange a small JSON protocol
 | Direction | Message | Purpose |
 |---|---|---|
 | core → agent | `sync` | full peer list + the agent's WireGuard private key, sent right after connect |
-| core → agent | `peer.add` / `peer.remove` | incremental peer changes |
+| core → agent | `peer.add` / `peer.remove` | incremental peer changes (`allowed_ips` / `excluded_ips` feed the agent's forwarding ACL) |
 | core → agent | `request.stats` | ask the agent to report stats immediately, instead of waiting for its periodic timer |
 | agent → core | `ready` | agent is up (hostname, agent version) |
 | agent → core | `ack` / `error` | result of a peer operation |
@@ -134,7 +142,9 @@ install script still generates a local keypair via `wicket-agent
 that key is immediately superseded by the server-issued one.)
 
 `wicket-agent` is configured entirely by CLI flags (`-server`, `-token`,
-`-interface`, `-listen-port`, `-private-key`), not by `config.yaml` — it
+`-interface`, `-listen-port`, `-private-key`; the two secrets default to
+`$WICKET_AGENT_TOKEN` / `$WICKET_AGENT_PRIVATE_KEY` so they stay out of `ps`),
+not by `config.yaml` — it
 never reads `internal/config`. Per-peer expiry is enforced locally with an
 in-process timer per peer (`expiryTracker` in `cmd/wicket-agent/main.go`),
 seeded from each peer's `ExpiresAt`, so expiry keeps working even while
@@ -147,8 +157,9 @@ immediately on disconnect instead.
 
 Agents are installed via a self-contained script served by the core at
 `/agent/install.sh` (embedded from `internal/portal/static/agent/install.sh`),
-which downloads the `wicket-agent` binary from `/agent/download`, generates a
-WireGuard keypair, and installs a systemd unit.
+which downloads the `wicket-agent` binary for the host's architecture from
+`/agent/download?arch=`, generates a WireGuard keypair, writes the secrets to
+`/etc/wicket-agent.env` (mode 600) and installs a systemd unit.
 
 ## Web layer
 

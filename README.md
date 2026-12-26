@@ -44,12 +44,17 @@ wg genkey | tee /tmp/wg-private.key        # → WICKET_WG_PRIVATE_KEY
 openssl rand -hex 32                        # → WICKET_PUBLIC_SESSION_SECRET
 openssl rand -hex 32                        # → WICKET_ADMIN_HMAC_SECRET
 openssl rand -hex 32                        # → WICKET_ADMIN_SESSION_SECRET
+openssl rand -hex 24                        # → POSTGRES_PASSWORD (also put it in db.dsn)
 ```
+
+Behind a reverse proxy, set `server.trusted_proxies` to the proxy's address
+(see [docs/configuration.md](docs/configuration.md#behind-a-reverse-proxy-servertrusted_proxies)).
 
 ### 4. Run
 
 ```bash
-# Docker: pulls the published image, no Go/templ toolchain needed
+# Docker: pulls the published image, no Go/templ toolchain needed.
+# :latest is the newest release (v* tag); :1.2.3 / :1.2 pin one.
 docker compose up -d
 
 # Or build and run from source

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"sync"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,11 +31,14 @@ import (
 
 var (
 	serverURL         = flag.String("server", "", "Wicket admin WebSocket URL e.g. wss://admin.vpn.example.com")
-	token             = flag.String("token", "", "Agent authentication token")
+	// Secrets default to env vars (set via the systemd EnvironmentFile) so they
+	// never appear in the process arguments, which every local user can read.
+	token             = flag.String("token", os.Getenv("WICKET_AGENT_TOKEN"), "Agent authentication token (default $WICKET_AGENT_TOKEN)")
 	iface             = flag.String("interface", "wg1", "WireGuard interface name to manage")
 	listenPort        = flag.Int("listen-port", 51820, "WireGuard listen port")
-	privateKey        = flag.String("private-key", "", "WireGuard private key (auto-generated if empty)")
+	privateKey        = flag.String("private-key", os.Getenv("WICKET_AGENT_PRIVATE_KEY"), "Legacy WireGuard private key fallback (default $WICKET_AGENT_PRIVATE_KEY)")
 	keepPeersOnDiscon = flag.Bool("keep-peers-on-disconnect", true, "Keep WireGuard peers when disconnected from Wicket (recommended)")
+	allowInsecure     = flag.Bool("allow-insecure", false, "Allow a plain ws:// server URL (token and WireGuard key sent unencrypted)")
 	generateKey       = flag.Bool("generate-key", false, "Generate a WireGuard private key and print it, then exit")
 	version           = "dev"
 )
@@ -60,6 +64,7 @@ func removeAgent() {
 		"/etc/systemd/system/wicket-agent.service",
 		"/usr/local/bin/wicket-agent",
 		"/etc/wicket-agent.key",
+		"/etc/wicket-agent.env",
 	}
 
 	for _, f := range files {
@@ -98,6 +103,13 @@ func main() {
 
 	if *serverURL == "" || *token == "" {
 		fmt.Fprintln(os.Stderr, "usage: wicket-agent --server <wss://...> --token <token> [--interface wg1] [--listen-port 51820] [--private-key <key>]")
+		os.Exit(1)
+	}
+
+	// The token goes up and the WireGuard private key comes down this
+	// connection, so refuse cleartext unless explicitly allowed.
+	if strings.HasPrefix(*serverURL, "ws://") && !*allowInsecure {
+		fmt.Fprintln(os.Stderr, "refusing plain ws:// server URL: the agent token and WireGuard private key would be sent unencrypted. Use wss://, or pass -allow-insecure (e.g. for a server on localhost or a trusted private network).")
 		os.Exit(1)
 	}
 
@@ -387,6 +399,7 @@ func handleMessage(ctx context.Context, conn *websocket.Conn, pm *wireguard.Loca
 		opErr := addPeer(pm, payload)
 		if opErr == nil {
 			expiry.set(payload.PublicKey, payload.ExpiresAt)
+			applyACL()
 		}
 		return sendAck(ctx, conn, env.MsgID, opErr)
 
@@ -398,6 +411,8 @@ func handleMessage(ctx context.Context, conn *websocket.Conn, pm *wireguard.Loca
 		log.Printf("Removing peer: %s (device %s)", payload.PublicKey[:8], payload.DeviceID[:8])
 		expiry.cancel(payload.PublicKey) // cancel timer — server is handling removal
 		opErr := pm.RemovePeer(payload.PublicKey)
+		delete(aclPeers, payload.PublicKey)
+		applyACL()
 		return sendAck(ctx, conn, env.MsgID, opErr)
 
 	default:
@@ -429,6 +444,8 @@ func applySync(pm *wireguard.LocalPeerManager, expiry *expiryTracker, payload ag
 		current[k] = true
 	}
 
+	clear(aclPeers) // sync is the full peer list: rebuild the ACL from scratch
+	defer applyACL()
 	desired := make(map[string]bool, len(payload.Peers))
 	for _, p := range payload.Peers {
 		desired[p.PublicKey] = true
@@ -451,6 +468,22 @@ func applySync(pm *wireguard.LocalPeerManager, expiry *expiryTracker, payload ag
 	return nil
 }
 
+// aclPeers is the agent's current peer set, used to rebuild the forwarding
+// ACL. Only touched from the connection's message loop goroutine.
+var aclPeers = map[string]wireguard.PeerConfig{}
+
+// applyACL rebuilds the forwarding ACL so each peer can only reach its own
+// routes. The agent adds no NAT: the LAN must route the VPN pool back here.
+func applyACL() {
+	peers := make([]wireguard.PeerConfig, 0, len(aclPeers))
+	for _, p := range aclPeers {
+		peers = append(peers, p)
+	}
+	if err := wireguard.ApplyForwardACL(*iface, peers); err != nil {
+		log.Printf("ERROR: applying forwarding ACL (is iptables installed?): %v", err)
+	}
+}
+
 func addPeer(pm *wireguard.LocalPeerManager, p agent.PeerConfig) error {
 	ipStr := p.AssignedIP
 	if ip, _, err := net.ParseCIDR(p.AssignedIP); err == nil {
@@ -461,19 +494,17 @@ func addPeer(pm *wireguard.LocalPeerManager, p agent.PeerConfig) error {
 		return fmt.Errorf("invalid assigned IP %q", p.AssignedIP)
 	}
 
-	allowedIPs := make([]net.IPNet, 0, len(p.AllowedIPs))
-	for _, cidr := range p.AllowedIPs {
-		_, ipNet, err := net.ParseCIDR(cidr)
-		if err == nil {
-			allowedIPs = append(allowedIPs, *ipNet)
-		}
+	cfg := wireguard.PeerConfig{
+		PublicKey:   p.PublicKey,
+		AssignedIP:  hostIP,
+		AllowedIPs:  wireguard.ParseCIDRs(p.AllowedIPs),
+		ExcludedIPs: wireguard.ParseCIDRs(p.ExcludedIPs),
 	}
-
-	return pm.AddPeer(wireguard.PeerConfig{
-		PublicKey:  p.PublicKey,
-		AssignedIP: hostIP,
-		AllowedIPs: allowedIPs,
-	})
+	if err := pm.AddPeer(cfg); err != nil {
+		return err
+	}
+	aclPeers[p.PublicKey] = cfg
+	return nil
 }
 
 func sendAck(ctx context.Context, conn *websocket.Conn, msgID string, opErr error) error {
@@ -502,11 +533,19 @@ func setupInterface(iface string) error {
 		}
 		log.Printf("Created WireGuard interface %s", iface)
 	}
+	// No ACL yet (first start or after a reboot): fail closed until the first
+	// sync. An existing chain is kept, so a plain service restart while the
+	// core is unreachable doesn't cut off peers still configured in the kernel.
+	if exec.Command("iptables", "-n", "-L", "WICKET-"+iface).Run() != nil {
+		if err := wireguard.ApplyForwardACL(iface, nil); err != nil {
+			log.Printf("ERROR: installing forwarding ACL (is iptables installed?): %v", err)
+		}
+	}
 	if err := exec.Command("ip", "link", "set", iface, "up").Run(); err != nil {
 		return fmt.Errorf("bringing up %s: %w", iface, err)
 	}
 	// Enable IPv4 forwarding now, and persist it across reboots via sysctl.d.
-	// No NAT/iptables is configured: the LAN must route the VPN pool back via this host.
+	// Forwarding is filtered per peer by applyACL; no NAT is configured.
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644); err != nil {
 		log.Printf("Warning: enabling ip_forward: %v", err)
 	}

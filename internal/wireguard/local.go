@@ -51,19 +51,10 @@ func (m *LocalPeerManager) AddPeer(cfg PeerConfig) error {
 		return fmt.Errorf("peer %s AssignedIP %s is not a valid IPv4 address", cfg.PublicKey, cfg.AssignedIP)
 	}
 
-	allowedIPs := make([]net.IPNet, 0, len(cfg.AllowedIPs)+1)
-
-	// Always include the assigned /32.
-	allowedIPs = append(allowedIPs, net.IPNet{
-		IP:   ip4,
-		Mask: net.CIDRMask(32, 32),
-	})
-
-	// Normalise and append subnet routes.
-	for _, ipNet := range cfg.AllowedIPs {
-		normalised := normaliseIPNet(ipNet)
-		allowedIPs = append(allowedIPs, normalised)
-	}
+	// Only the peer's own /32: route access is enforced by the forwarding ACL.
+	// Putting routes here would let the peer send packets from any source IP
+	// in them, and peers sharing a route would steal it from each other.
+	allowedIPs := []net.IPNet{{IP: ip4, Mask: net.CIDRMask(32, 32)}}
 
 	peerCfg := wgtypes.PeerConfig{
 		PublicKey:         key,

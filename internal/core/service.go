@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +23,7 @@ import (
 // Service is the central business logic layer.
 type Service struct {
 	db         *db.DB
-	peers      *wireguard.LocalPeerManager
+	peers      PeerManager
 	cfg        *config.Config
 	log        *zap.Logger
 	eventCh    chan Event
@@ -59,14 +60,12 @@ func (s *Service) notifyAgentPeerUpdate(ctx context.Context, dev *db.Device, ses
 		return
 	}
 	routes, _ := s.db.ListRoutesForDevice(ctx, dev.ID)
-	allowedIPs := []string{dev.AssignedIP + "/32"}
-	for _, r := range routes {
-		allowedIPs = append(allowedIPs, r.CIDR)
-	}
+	allowedIPs, excludedIPs := db.SplitRouteCIDRs(routes)
 	s.reconciler.agentHub.SendPeerAdd(agentIDs, AgentPeer{
-		PublicKey:  dev.PublicKey,
-		AssignedIP: dev.AssignedIP + "/32",
-		AllowedIPs: allowedIPs,
+		PublicKey:   dev.PublicKey,
+		AssignedIP:  dev.AssignedIP + "/32",
+		AllowedIPs:  allowedIPs,
+		ExcludedIPs: excludedIPs,
 		DeviceID:   dev.ID,
 		DeviceName: dev.Name,
 		ExpiresAt:  session.ExpiresAt,
@@ -74,7 +73,16 @@ func (s *Service) notifyAgentPeerUpdate(ctx context.Context, dev *db.Device, ses
 }
 
 // NewService constructs the core service.
-func NewService(database *db.DB, peers *wireguard.LocalPeerManager, cfg *config.Config, log *zap.Logger) *Service {
+// PeerManager is the WireGuard peer API the core uses. Implemented by
+// *wireguard.LocalPeerManager; the DB-backed tests use a fake.
+type PeerManager interface {
+	AddPeer(wireguard.PeerConfig) error
+	RemovePeer(publicKey string) error
+	ListPeers() ([]string, error)
+	GetStats() ([]wireguard.PeerStats, error)
+}
+
+func NewService(database *db.DB, peers PeerManager, cfg *config.Config, log *zap.Logger) *Service {
 	return &Service{
 		db:      database,
 		peers:   peers,
@@ -102,6 +110,9 @@ func (s *Service) emit(e Event) {
 // Auth / Users
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ErrUserDisabled is returned by HandleLogin for accounts an admin disabled.
+var ErrUserDisabled = errors.New("user account is disabled")
+
 // LoginResult is returned by HandleLogin.
 type LoginResult struct {
 	User       *db.User
@@ -115,6 +126,9 @@ func (s *Service) HandleLogin(ctx context.Context, sub, email, displayName, ipAd
 	user, err := s.db.UpsertUser(ctx, sub, email, displayName)
 	if err != nil {
 		return nil, fmt.Errorf("upserting user: %w", err)
+	}
+	if !user.IsActive {
+		return nil, ErrUserDisabled
 	}
 
 	// Determine if this is the first login by checking whether the user
@@ -451,55 +465,13 @@ func (s *Service) buildClientConfig(ctx context.Context, dev *db.Device, private
 
 // buildPeerConfigForDevice constructs a wireguard.PeerConfig from a Device.
 // Used for immediate peer addition on session activation.
-func (s *Service) buildPeerConfigForDevice(ctx context.Context, dev *db.Device) (*wireguard.PeerConfig, error) {
-	subnets, err := s.db.ListRoutesForDevice(ctx, dev.ID)
-	if err != nil {
-		return nil, fmt.Errorf("listing subnets: %w", err)
-	}
-
-	allowedIPs := make([]net.IPNet, 0, len(subnets)+1)
-	for _, sub := range subnets {
-		_, ipNet, err := net.ParseCIDR(sub.CIDR)
-		if err != nil {
-			s.log.Warn("skipping invalid subnet CIDR",
-				zap.String("cidr", sub.CIDR), zap.Error(err))
-			continue
-		}
-		allowedIPs = append(allowedIPs, *ipNet)
-	}
-
-	// If no subnets configured, fall back to the full VPN subnet.
-	// This ensures the peer can at least reach the server.
-	if len(allowedIPs) == 0 {
-		_, vpnNet, err := net.ParseCIDR(s.cfg.WireGuard.Address)
-		if err == nil {
-			allowedIPs = append(allowedIPs, *vpnNet)
-			s.log.Debug("no subnets configured for device, using VPN subnet as fallback",
-				zap.String("device", dev.Name),
-				zap.String("subnet", vpnNet.String()),
-			)
-		}
-	}
-
-	ip := net.ParseIP(dev.AssignedIP)
+func (s *Service) buildPeerConfigForDevice(_ context.Context, dev *db.Device) (*wireguard.PeerConfig, error) {
+	ip := net.ParseIP(dev.AssignedIP).To4()
 	if ip == nil {
 		return nil, fmt.Errorf("invalid assigned IP %q for device %s", dev.AssignedIP, dev.Name)
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-
-	s.log.Debug("built peer config",
-		zap.String("device", dev.Name),
-		zap.String("assigned_ip", ip.String()),
-		zap.Int("allowed_ip_count", len(allowedIPs)),
-	)
-
-	return &wireguard.PeerConfig{
-		PublicKey:  dev.PublicKey,
-		AssignedIP: ip,
-		AllowedIPs: allowedIPs,
-	}, nil
+	// Routes are enforced by the reconciler's forwarding ACL, not WireGuard.
+	return &wireguard.PeerConfig{PublicKey: dev.PublicKey, AssignedIP: ip}, nil
 }
 
 // ApproveDevice marks a device as approved, adds the peer to WireGuard if
@@ -814,6 +786,18 @@ func (s *Service) ActivateSession(ctx context.Context, deviceID, userID, ipAddre
 	}
 	if !dev.IsActive {
 		return nil, errors.New("device has been disabled by an administrator")
+	}
+	// Re-check the owner on every activation (auto-renew and always-connected
+	// restores included): disabled users and lost group access get no session.
+	if owner, err := s.db.GetUserByID(ctx, dev.UserID); err != nil || !owner.IsActive {
+		return nil, ErrUserDisabled
+	}
+	groups, err := s.db.ListGroupsForUser(ctx, dev.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("listing groups for user: %w", err)
+	}
+	if !slices.ContainsFunc(groups, func(g *db.Group) bool { return g.ID == dev.GroupID }) {
+		return nil, errors.New("user no longer has access to this device's group")
 	}
 
 	// Idempotency guard — return existing active session if one already exists.

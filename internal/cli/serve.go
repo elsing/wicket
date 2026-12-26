@@ -87,7 +87,11 @@ func runServe(_ *cobra.Command, _ []string) error {
 	)
 
 	// ── WebSocket hub ─────────────────────────────────────────────────────────
-	hub := ws.New(srv.Service().Events(), log)
+	var originHosts []string
+	for _, o := range cfg.ExternalOrigins() {
+		originHosts = append(originHosts, o.Host)
+	}
+	hub := ws.New(srv.Service().Events(), log, originHosts...)
 	go hub.Run(ctx)
 
 	// ── Email notifier ────────────────────────────────────────────────────────
