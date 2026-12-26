@@ -23,27 +23,46 @@ error()   { echo "[ERROR] $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || error "Please run as root: sudo bash $0"
 
 # ── Detect existing installation ──────────────────────────────────────────────
+BIN="${INSTALL_DIR}/wicket-agent"
+bin_works() { [ -x "$1" ] && "$1" -generate-key >/dev/null 2>&1; }
+
 ALREADY_INSTALLED=false
-if [ -f "${INSTALL_DIR}/wicket-agent" ]; then
+RECONFIGURE=false
+if [ -f "${BIN}" ]; then
     ALREADY_INSTALLED=true
     warning "wicket-agent is already installed."
-    exec < /dev/tty
-    read -rp "Update binary and keep existing config? [Y/n]: " CONFIRM
-    CONFIRM="${CONFIRM:-Y}"
-    if [[ "${CONFIRM}" =~ ^[Nn] ]]; then
-        info "Aborted. To remove: wicket-agent remove"
-        exit 0
+    if [ -z "${AGENT_TOKEN:-}" ]; then
+        exec < /dev/tty
+        read -rp "Update binary and keep existing config? [Y/n] (n = reconfigure): " CONFIRM
+        [[ "${CONFIRM:-Y}" =~ ^[Nn] ]] && RECONFIGURE=true
+    else
+        RECONFIGURE=true  # token supplied via env => reconfigure
     fi
 fi
 
-# ── Download binary ────────────────────────────────────────────────────────────
-info "Downloading wicket-agent from ${WICKET_PUBLIC_URL}..."
-curl -fsSL --output "${INSTALL_DIR}/wicket-agent" "${WICKET_PUBLIC_URL}/agent/download"
-chmod +x "${INSTALL_DIR}/wicket-agent"
-info "Installed to ${INSTALL_DIR}/wicket-agent"
+# ── Download binary (skipped if a working one exists and is unconfigured) ─────
+case "$(uname -m)" in
+    x86_64|amd64)  ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    armv6l|armv7l|arm*) ARCH=arm ;;
+    *) error "Unsupported architecture: $(uname -m)" ;;
+esac
 
-# If updating with an existing service, just restart and exit
-if [ "${ALREADY_INSTALLED}" = "true" ] && [ -f "${SERVICE_FILE}" ]; then
+if [ "${ALREADY_INSTALLED}" = "true" ] && [ ! -f "${SERVICE_FILE}" ] && bin_works "${BIN}"; then
+    info "Working binary already present and no service configured; keeping it."
+else
+    info "Downloading wicket-agent (${ARCH}) from ${WICKET_PUBLIC_URL}..."
+    TMP="$(mktemp)"
+    trap 'rm -f "${TMP}"' EXIT
+    curl -fsSL --output "${TMP}" "${WICKET_PUBLIC_URL}/agent/download?arch=${ARCH}"
+    chmod +x "${TMP}"
+    bin_works "${TMP}" || error "Downloaded binary does not run on this machine"
+    mv "${TMP}" "${BIN}"
+    info "Installed to ${BIN}"
+fi
+
+# Plain update of an existing service: just restart
+if [ "${ALREADY_INSTALLED}" = "true" ] && [ -f "${SERVICE_FILE}" ] && [ "${RECONFIGURE}" = "false" ]; then
     info "Restarting service with updated binary..."
     systemctl restart "${SERVICE_NAME}"
     info "Done. Logs: journalctl -u ${SERVICE_NAME} -f"
@@ -96,7 +115,7 @@ info "Private key saved to ${KEY_FILE}"
 
 # ── Create systemd service ─────────────────────────────────────────────────────
 info "Creating systemd service..."
-cat > "${SERVICE_FILE}" << SVCEOF
+(umask 177; cat > "${SERVICE_FILE}" << SVCEOF
 [Unit]
 Description=Wicket VPN Agent
 After=network-online.target
@@ -111,6 +130,8 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 SVCEOF
+)
+chmod 600 "${SERVICE_FILE}"
 
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"

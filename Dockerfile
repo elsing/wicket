@@ -20,8 +20,11 @@ COPY . .
 RUN go tool templ generate && \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -ldflags="-s -w" -o /wicket ./cmd/wicket && \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -ldflags="-s -w" -o /wicket-agent ./cmd/wicket-agent
+    mkdir /agents && \
+    for t in amd64 arm64 arm; do \
+      CGO_ENABLED=0 GOOS=linux GOARCH=$t GOARM=6 \
+      go build -ldflags="-s -w" -o /agents/wicket-agent-$t ./cmd/wicket-agent || exit 1; \
+    done
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 FROM alpine:3.20
@@ -35,7 +38,7 @@ RUN apk add --no-cache \
 RUN mkdir -p /data /etc/wicket /var/run/wicket
 
 COPY --from=builder /wicket /usr/local/bin/wicket
-COPY --from=builder /wicket-agent /usr/local/bin/wicket-agent
+COPY --from=builder /agents/ /usr/local/share/wicket/agents/
 COPY web/ /app/web/
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

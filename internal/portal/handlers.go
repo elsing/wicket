@@ -133,15 +133,24 @@ func (h *Handler) serverError(w http.ResponseWriter, msg string, err error) {
 	http.Error(w, msg, http.StatusInternalServerError)
 }
 
-// agentBinaryPath is where wicket-agent lives inside the container.
-const agentBinaryPath = "/usr/local/bin/wicket-agent"
+// agentBinaryDir holds the per-arch wicket-agent builds inside the container.
+const agentBinaryDir = "/usr/local/share/wicket/agents"
 
 // handleAgentDownload serves the wicket-agent binary directly.
 // Rate-limited to 10 requests/minute per IP.
 func (h *Handler) handleAgentDownload(w http.ResponseWriter, r *http.Request) {
-	f, err := os.Open(agentBinaryPath)
+	arch := r.URL.Query().Get("arch")
+	if arch == "" {
+		arch = "amd64"
+	}
+	if arch != "amd64" && arch != "arm64" && arch != "arm" {
+		http.Error(w, "unsupported arch", http.StatusBadRequest)
+		return
+	}
+	path := agentBinaryDir + "/wicket-agent-" + arch
+	f, err := os.Open(path)
 	if err != nil {
-		h.log.Warn("agent binary not found", zap.String("path", agentBinaryPath), zap.Error(err))
+		h.log.Warn("agent binary not found", zap.String("path", path), zap.Error(err))
 		http.Error(w, "agent binary not available", http.StatusNotFound)
 		return
 	}

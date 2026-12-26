@@ -505,8 +505,17 @@ func setupInterface(iface string) error {
 	if err := exec.Command("ip", "link", "set", iface, "up").Run(); err != nil {
 		return fmt.Errorf("bringing up %s: %w", iface, err)
 	}
-	// Enable IP forwarding
-	_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644)
+	// Enable IPv4 forwarding now, and persist it across reboots via sysctl.d.
+	// No NAT/iptables is configured: the LAN must route the VPN pool back via this host.
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644); err != nil {
+		log.Printf("Warning: enabling ip_forward: %v", err)
+	}
+	const sysctlConf = "/etc/sysctl.d/99-wicket-agent.conf"
+	if _, err := os.Stat(sysctlConf); err != nil {
+		if err := os.WriteFile(sysctlConf, []byte("net.ipv4.ip_forward = 1\n"), 0644); err != nil {
+			log.Printf("Warning: persisting ip_forward to %s: %v", sysctlConf, err)
+		}
+	}
 	return nil
 }
 

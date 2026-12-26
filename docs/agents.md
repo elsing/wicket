@@ -66,6 +66,26 @@ sets `endpoint_override`, generated client configs point at that endpoint
 instead of the core's; otherwise they use the agent's own `endpoint` field
 (set when registering the agent).
 
+## Routing and forwarding
+
+The agent only creates the WireGuard interface and manages peers; peers
+are routed by their AllowedIPs. **It does not configure NAT or any
+iptables rules.** Traffic leaves the agent host with the client's VPN
+address as its source.
+
+- **IPv4 forwarding** is required. On startup the agent enables it
+  (`/proc/sys/net/ipv4/ip_forward`) and persists it by writing
+  `/etc/sysctl.d/99-wicket-agent.conf` (`net.ipv4.ip_forward = 1`). It
+  logs a warning if either step fails (e.g. read-only filesystem). It
+  never overwrites an existing copy of that file.
+- **Return route:** because there is no NAT, hosts on the agent's LAN must
+  send traffic for the VPN pool back via the agent host (a static route on
+  your router, or the agent host as default gateway).
+- **Firewall:** if the host's FORWARD policy is DROP (Docker, ufw), allow
+  forwarding for the WireGuard interface yourself, e.g.
+  `iptables -A FORWARD -i wg1 -j ACCEPT` and `-o wg1`.
+- IPv6 forwarding is not configured.
+
 ## Rotating an agent's key
 
 ```bash
