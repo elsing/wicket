@@ -94,6 +94,7 @@ func NewHandler(
 	r.Use(portal.RealIP(portal.ParseTrustedProxies(cfg.Server.TrustedProxies)))
 	r.Use(middleware.RequestID)
 	r.Use(portal.SecurityHeaders)
+	r.Use(portal.CrossOriginProtection(cfg))
 	r.Use(middleware.Recoverer)
 
 	r.Handle("/static/*", http.StripPrefix("/static/", noCacheHeaders(http.FileServer(http.Dir("web/admin/static")))))
@@ -889,7 +890,7 @@ func (h *Handler) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "name is required", http.StatusBadRequest)
 		return
 	}
-	token, hash, err := h.svc.GenerateAgentToken()
+	secret, hash, err := h.svc.GenerateAgentToken()
 	if err != nil {
 		h.log.Error("generating agent token", zap.Error(err))
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -913,7 +914,7 @@ func (h *Handler) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	sessA := portal.SessionFromContext(r.Context())
 	h.svc.WriteAdminAuditLog(r.Context(), sessA.UserID, db.AuditEventAgentCreated, clientIP(r), name)
 	w.Header().Set("HX-Trigger", `{"refreshAgentsList": true}`)
-	renderAgentToken(w, r, agent, token)
+	renderAgentToken(w, r, agent, core.AgentToken(agent.ID, secret))
 }
 
 func (h *Handler) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
@@ -923,6 +924,7 @@ func (h *Handler) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "deleting agent", err)
 		return
 	}
+	h.agentHub.Disconnect(agentID)
 	h.svc.WriteAdminAuditLog(r.Context(), sessDA.UserID, db.AuditEventAgentDeleted, clientIP(r), agentID)
 	w.WriteHeader(http.StatusOK)
 }
@@ -933,6 +935,7 @@ func (h *Handler) handleRevokeAgent(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "revoking agent", err)
 		return
 	}
+	h.agentHub.Disconnect(agentID) // a revoked agent must not keep its live session
 	// Return the updated card (now showing revoked state + delete button)
 	a, err := h.svc.DB().GetAgentByID(r.Context(), agentID)
 	if err != nil {

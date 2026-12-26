@@ -53,7 +53,8 @@ Behind a reverse proxy, set `server.trusted_proxies` to the proxy's address
 ### 4. Run
 
 ```bash
-# Docker: pulls the published image, no Go/templ toolchain needed
+# Docker: pulls the published image, no Go/templ toolchain needed.
+# :latest is the newest release (v* tag); :1.2.3 / :1.2 pin one.
 docker compose up -d
 
 # Or build and run from source

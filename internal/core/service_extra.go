@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"fmt"
+	"strings"
 
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
@@ -111,19 +112,34 @@ func (s *Service) DeriveAgentPublicKey(privateKey string) (string, error) {
 }
 
 
-// Returns the matching agent or an error if no match is found.
+// AgentToken builds the token handed to the agent: "<agentID>.<secret>". The
+// ID prefix lets VerifyAgentToken check one bcrypt hash instead of all of them.
+func AgentToken(agentID, secret string) string { return agentID + "." + secret }
+
+// VerifyAgentToken returns the active agent the token belongs to.
+// Tokens issued before the "<agentID>." prefix existed are still accepted,
+// at the cost of one bcrypt comparison per active agent.
 func (s *Service) VerifyAgentToken(ctx context.Context, token string) (*db.Agent, error) {
+	if id, secret, ok := strings.Cut(token, "."); ok {
+		agent, err := s.db.GetAgentByID(ctx, id)
+		if err != nil || !agent.IsActive ||
+			bcrypt.CompareHashAndPassword([]byte(agent.TokenHash), []byte(secret)) != nil {
+			return nil, fmt.Errorf("invalid agent token")
+		}
+		return agent, nil
+	}
+
+	// ponytail: legacy tokens, O(agents) bcrypt per attempt; /agent/connect is
+	// rate-limited per IP. Re-register old agents to move them to the new format.
 	agents, err := s.db.GetActiveAgents(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("loading agents: %w", err)
 	}
-
 	for _, agent := range agents {
 		if err := bcrypt.CompareHashAndPassword([]byte(agent.TokenHash), []byte(token)); err == nil {
 			return agent, nil
 		}
 	}
-
 	return nil, fmt.Errorf("invalid agent token")
 }
 

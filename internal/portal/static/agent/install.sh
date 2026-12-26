@@ -81,6 +81,13 @@ if [ "${ALREADY_INSTALLED}" = "true" ] && [ -f "${SERVICE_FILE}" ] && [ "${RECON
         chmod 600 "${SERVICE_FILE}"
         systemctl daemon-reload
     fi
+    # Newer agents refuse plain ws:// unless told otherwise; keep existing
+    # ws:// installs running, but say so.
+    if grep -q -- '-server ws://' "${SERVICE_FILE}" && ! grep -q -- '-allow-insecure' "${SERVICE_FILE}"; then
+        warning "This agent connects over plain ws:// (token and WireGuard key unencrypted). Keeping it working with -allow-insecure; switch to wss:// by re-running and answering n."
+        sed -i -E 's|^(ExecStart=.*)$|\1 -allow-insecure|' "${SERVICE_FILE}"
+        systemctl daemon-reload
+    fi
     info "Restarting service with updated binary..."
     systemctl restart "${SERVICE_NAME}"
     info "Done. Logs: journalctl -u ${SERVICE_NAME} -f"
@@ -126,6 +133,17 @@ if [ -z "${WG_PORT:-}" ]; then
     WG_PORT="${WG_PORT:-51820}"
 fi
 
+INSECURE_FLAG=""
+if [[ "${WICKET_SERVER}" == ws://* ]]; then
+    warning "${WICKET_SERVER} is plain ws://: the agent token and WireGuard private key will be sent unencrypted."
+    if [ -z "${ALLOW_INSECURE:-}" ]; then
+        exec < /dev/tty
+        read -rp "Continue anyway? [y/N]: " ALLOW_INSECURE
+    fi
+    [[ "${ALLOW_INSECURE}" =~ ^[Yy] ]] || error "Aborted. Use a wss:// URL."
+    INSECURE_FLAG=" -allow-insecure"
+fi
+
 # ── Save private key ───────────────────────────────────────────────────────────
 echo "${PRIVATE_KEY}" > "${KEY_FILE}"
 chmod 600 "${KEY_FILE}"
@@ -146,7 +164,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=${ENV_FILE}
-ExecStart=${INSTALL_DIR}/wicket-agent -server ${WICKET_SERVER} -interface ${WG_IFACE} -listen-port ${WG_PORT}
+ExecStart=${INSTALL_DIR}/wicket-agent -server ${WICKET_SERVER} -interface ${WG_IFACE} -listen-port ${WG_PORT}${INSECURE_FLAG}
 Restart=always
 RestartSec=10
 

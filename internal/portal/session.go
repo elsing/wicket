@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -156,10 +157,9 @@ func (sm *SessionManager) Middleware(loginPath string, validator ...UserValidato
 			if err != nil {
 				sm.Clear(w)
 				redirectURL := loginPath
-				if r.URL.RequestURI() != "/" {
-					redirectURL += "?next=" + base64.RawURLEncoding.EncodeToString(
-						[]byte(r.URL.RequestURI()),
-					)
+				// Only remember real page navigations, not htmx fragments or POSTs.
+				if r.Method == http.MethodGet && r.Header.Get("HX-Request") == "" && r.URL.RequestURI() != "/" {
+					redirectURL += "?next=" + url.QueryEscape(r.URL.RequestURI())
 				}
 				http.Redirect(w, r, redirectURL, http.StatusFound)
 				return
@@ -175,6 +175,16 @@ func (sm *SessionManager) Middleware(loginPath string, validator ...UserValidato
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// SafeNext reports whether next is a same-site relative path that's safe to
+// redirect to after login: "/x", not "//evil", "/\\evil" or "https://evil".
+func SafeNext(next string) bool {
+	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.Contains(next, "\\") {
+		return false
+	}
+	u, err := url.Parse(next)
+	return err == nil && u.Scheme == "" && u.Host == ""
 }
 
 // RequireAdmin is middleware that rejects requests from non-admin users.

@@ -71,10 +71,29 @@ IdP doesn't re-enable the account; only **Enable** does. Disable users here
 as well as in the IdP: disabling them only in the IdP leaves existing VPN
 sessions running until they expire.
 
+## Browser protections
+
+Both portals:
+
+- reject cross-site state-changing requests (CSRF), using Go's
+  `http.CrossOriginProtection` (`Sec-Fetch-Site` / `Origin` checks).
+  Requests from sibling subdomains are rejected too, which `SameSite`
+  cookies alone don't cover;
+- accept browser WebSockets only from their own host or the configured
+  `server.external_url` / `admin.external_url`;
+- send a Content-Security-Policy that allows first-party scripts only
+  (htmx and qrcodejs are served from `/static`, not a CDN), plus
+  `X-Frame-Options: DENY`.
+
+If your proxy rewrites the `Host` header, make sure `external_url`s match
+what browsers use, or POSTs will be rejected with 403.
+
 ## Admin portal is intentionally locked down
 
-`admin.bind_addr` is validated at startup to reject anything starting with
-`0.0.0.0` — the admin portal must only ever be reachable from the host or
+`admin.bind_addr` must be a loopback or private address (`127.0.0.1`,
+`localhost`, `::1`, or an RFC 1918 address such as the VPN address).
+`0.0.0.0`, `[::]`, a bare `:9090` and public IPs are rejected at startup —
+the admin portal must only ever be reachable from the host or
 over the VPN itself, never the public internet. If you need remote admin
 access, put it behind the VPN (a group with `is_public: true` covers this)
 or an SSH tunnel, not a public reverse-proxy route.
@@ -115,7 +134,9 @@ secret doesn't compromise the other.
 only — they're brute-force protection in front of OIDC, not a general API
 rate limiter. `allow_portal_session_extension` controls whether a still-valid
 portal session can extend a VPN session without forcing a full OIDC
-re-auth; turn it off if you want every extension to re-verify identity.
+re-auth. Turned off, **Extend** only works within 5 minutes of logging in;
+otherwise the portal sends the user to log in again first. It also stops
+auto-renew on login.
 
 ## Metrics section
 

@@ -632,7 +632,10 @@ func (d *DB) ExtendSession(ctx context.Context, id string, by time.Duration) (*S
 func (d *DB) RevokeSession(ctx context.Context, id, revokedBy string) error {
 	now := time.Now().UTC()
 	_, err := d.sql.ExecContext(ctx, `
-		UPDATE sessions SET status = 'revoked', revoked_at = $1, revoked_by = $2
+		UPDATE sessions SET status = 'revoked', revoked_at = $1,
+		       -- NULL for actors that aren't users (local admins, system), which
+		       -- would otherwise violate the users FK and fail the revoke.
+		       revoked_by = (SELECT id FROM users WHERE id = $2)
 		WHERE id = $3
 	`, now, revokedBy, id)
 	return err
@@ -837,7 +840,8 @@ func (d *DB) WriteAuditLog(ctx context.Context, entry *AuditLog) error {
 	}
 	_, err := d.sql.ExecContext(ctx, `
 		INSERT INTO audit_log (id, user_id, device_id, agent_id, event, metadata, ip_address, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		-- user_id: NULL unless it's a real user (local admins aren't), see RevokeSession.
+		VALUES ($1, (SELECT id FROM users WHERE id = $2), $3, $4, $5, $6, $7, $8)
 		ON CONFLICT DO NOTHING
 	`, entry.ID, entry.UserID, entry.DeviceID, entry.AgentID,
 		entry.Event, entry.Metadata, entry.IPAddress, entry.CreatedAt)

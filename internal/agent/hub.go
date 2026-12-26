@@ -137,8 +137,14 @@ func (h *Hub) HandleConnect(w http.ResponseWriter, r *http.Request, agentID stri
 	}
 
 	h.mu.Lock()
+	old := h.agents[agentID]
 	h.agents[agentID] = ca
 	h.mu.Unlock()
+	if old != nil {
+		// Same agent reconnected (or a duplicate install): newest wins. Closed
+		// outside the lock: Close waits for the peer's close frame.
+		old.conn.Close(websocket.StatusPolicyViolation, "replaced by a newer connection")
+	}
 
 	h.log.Info("agent connected", zap.String("agent", a.Name), zap.String("pool", a.VPNPool))
 	if h.emitEvent != nil {
@@ -165,7 +171,9 @@ func (h *Hub) HandleConnect(w http.ResponseWriter, r *http.Request, agentID stri
 
 	defer func() {
 		h.mu.Lock()
-		delete(h.agents, agentID)
+		if h.agents[agentID] == ca { // don't evict a newer connection
+			delete(h.agents, agentID)
+		}
 		h.mu.Unlock()
 		h.log.Info("agent disconnected", zap.String("agent", a.Name))
 		if h.emitEvent != nil {
@@ -226,6 +234,20 @@ func (h *Hub) serveAgent(ctx context.Context, ca *ConnectedAgent) {
 	}
 }
 
+// Disconnect closes an agent's live connection, if any (on revoke/delete).
+// The agent's reconnect then fails token verification.
+func (h *Hub) Disconnect(agentID string) {
+	if h == nil {
+		return
+	}
+	h.mu.RLock()
+	ca := h.agents[agentID]
+	h.mu.RUnlock()
+	if ca != nil {
+		ca.conn.Close(websocket.StatusPolicyViolation, "agent revoked")
+	}
+}
+
 func (h *Hub) handleAgentMessage(ca *ConnectedAgent, msg Envelope) {
 	switch msg.Type {
 	case MsgReady:
@@ -258,13 +280,24 @@ func (h *Hub) handleAgentMessage(ca *ConnectedAgent, msg Envelope) {
 	}
 }
 
-// writeAgentMetrics writes per-peer WireGuard stats from an agent status report.
-func (h *Hub) writeAgentMetrics(_ string, payload StatusPayload) {
+// writeAgentMetrics writes per-peer WireGuard stats from an agent status
+// report. Only devices in the agent's own groups are accepted, so one agent
+// can't write metrics (or source IPs) for devices it doesn't serve.
+func (h *Hub) writeAgentMetrics(agentID string, payload StatusPayload) {
 	ctx := context.Background()
+	groups, err := getAgentGroups(ctx, h.db, agentID)
+	if err != nil {
+		h.log.Warn("agent metrics: loading agent groups", zap.Error(err))
+		return
+	}
+	served := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		served[g.ID] = true
+	}
 	for _, ps := range payload.PeerStats {
 		dev, err := h.db.GetDeviceByPublicKey(ctx, ps.PublicKey)
-		if err != nil {
-			continue // unknown peer — skip
+		if err != nil || !served[dev.GroupID] {
+			continue // unknown peer, or not this agent's device
 		}
 		snap := &db.MetricSnapshot{
 			DeviceID:      dev.ID,

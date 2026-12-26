@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"sync"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,6 +38,7 @@ var (
 	listenPort        = flag.Int("listen-port", 51820, "WireGuard listen port")
 	privateKey        = flag.String("private-key", os.Getenv("WICKET_AGENT_PRIVATE_KEY"), "Legacy WireGuard private key fallback (default $WICKET_AGENT_PRIVATE_KEY)")
 	keepPeersOnDiscon = flag.Bool("keep-peers-on-disconnect", true, "Keep WireGuard peers when disconnected from Wicket (recommended)")
+	allowInsecure     = flag.Bool("allow-insecure", false, "Allow a plain ws:// server URL (token and WireGuard key sent unencrypted)")
 	generateKey       = flag.Bool("generate-key", false, "Generate a WireGuard private key and print it, then exit")
 	version           = "dev"
 )
@@ -101,6 +103,13 @@ func main() {
 
 	if *serverURL == "" || *token == "" {
 		fmt.Fprintln(os.Stderr, "usage: wicket-agent --server <wss://...> --token <token> [--interface wg1] [--listen-port 51820] [--private-key <key>]")
+		os.Exit(1)
+	}
+
+	// The token goes up and the WireGuard private key comes down this
+	// connection, so refuse cleartext unless explicitly allowed.
+	if strings.HasPrefix(*serverURL, "ws://") && !*allowInsecure {
+		fmt.Fprintln(os.Stderr, "refusing plain ws:// server URL: the agent token and WireGuard private key would be sent unencrypted. Use wss://, or pass -allow-insecure (e.g. for a server on localhost or a trusted private network).")
 		os.Exit(1)
 	}
 

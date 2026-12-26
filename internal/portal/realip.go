@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/wicket-vpn/wicket/internal/config"
 )
 
 // forwardedHeaders are only honoured from a trusted proxy.
@@ -111,4 +113,18 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// CrossOriginProtection rejects cross-site state-changing requests (CSRF)
+// using Go's built-in Sec-Fetch-Site / Origin check. GET/HEAD/OPTIONS pass,
+// so OIDC callbacks and agent WebSockets are unaffected. The portals'
+// external URLs are trusted too, for proxies that rewrite Host.
+func CrossOriginProtection(cfg *config.Config) func(http.Handler) http.Handler {
+	cop := http.NewCrossOriginProtection()
+	for _, o := range cfg.ExternalOrigins() {
+		if err := cop.AddTrustedOrigin(o.String()); err != nil {
+			log.Printf("wicket: ignoring external URL %s for CSRF trust: %v", o, err)
+		}
+	}
+	return cop.Handler
 }

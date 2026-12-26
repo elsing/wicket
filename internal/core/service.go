@@ -23,7 +23,7 @@ import (
 // Service is the central business logic layer.
 type Service struct {
 	db         *db.DB
-	peers      *wireguard.LocalPeerManager
+	peers      PeerManager
 	cfg        *config.Config
 	log        *zap.Logger
 	eventCh    chan Event
@@ -73,7 +73,16 @@ func (s *Service) notifyAgentPeerUpdate(ctx context.Context, dev *db.Device, ses
 }
 
 // NewService constructs the core service.
-func NewService(database *db.DB, peers *wireguard.LocalPeerManager, cfg *config.Config, log *zap.Logger) *Service {
+// PeerManager is the WireGuard peer API the core uses. Implemented by
+// *wireguard.LocalPeerManager; the DB-backed tests use a fake.
+type PeerManager interface {
+	AddPeer(wireguard.PeerConfig) error
+	RemovePeer(publicKey string) error
+	ListPeers() ([]string, error)
+	GetStats() ([]wireguard.PeerStats, error)
+}
+
+func NewService(database *db.DB, peers PeerManager, cfg *config.Config, log *zap.Logger) *Service {
 	return &Service{
 		db:      database,
 		peers:   peers,

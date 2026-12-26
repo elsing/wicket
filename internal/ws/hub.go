@@ -45,16 +45,23 @@ type Hub struct {
 	log    *zap.Logger
 	events <-chan core.Event
 
+	// originHosts are extra browser Origin hosts accepted besides the
+	// request's own Host (the portals' external URLs, behind a proxy).
+	originHosts []string
+
 	mu      sync.RWMutex
 	clients map[*client]struct{}
 }
 
-// New creates a Hub that consumes from the given event channel.
-func New(events <-chan core.Event, log *zap.Logger) *Hub {
+// New creates a Hub that consumes from the given event channel. Browser
+// WebSockets are only accepted from the request's own host or originHosts,
+// so other sites can't open one with the user's cookies.
+func New(events <-chan core.Event, log *zap.Logger, originHosts ...string) *Hub {
 	return &Hub{
-		log:     log,
-		events:  events,
-		clients: make(map[*client]struct{}),
+		log:         log,
+		events:      events,
+		originHosts: originHosts,
+		clients:     make(map[*client]struct{}),
 	}
 }
 
@@ -160,10 +167,7 @@ func (h *Hub) ConnectedCount() map[ClientKind]int {
 // HandlePublic upgrades a public portal request to a WebSocket connection.
 // userID must be extracted from the validated session before calling this.
 func (h *Hub) HandlePublic(w http.ResponseWriter, r *http.Request, userID string) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		// Only accept connections from the same origin to prevent CSRF.
-		OriginPatterns: []string{"*"}, // tightened per deployment via config
-	})
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: h.originHosts})
 	if err != nil {
 		h.log.Warn("WebSocket upgrade failed (public)", zap.Error(err))
 		return
@@ -186,9 +190,7 @@ func (h *Hub) HandlePublic(w http.ResponseWriter, r *http.Request, userID string
 
 // HandleAdmin upgrades an admin portal request to a WebSocket connection.
 func (h *Hub) HandleAdmin(w http.ResponseWriter, r *http.Request, userID string) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		OriginPatterns: []string{"*"},
-	})
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: h.originHosts})
 	if err != nil {
 		h.log.Warn("WebSocket upgrade failed (admin)", zap.Error(err))
 		return
@@ -209,33 +211,6 @@ func (h *Hub) HandleAdmin(w http.ResponseWriter, r *http.Request, userID string)
 	h.log.Debug("admin WebSocket disconnected", zap.String("user_id", userID))
 }
 
-// HandleAgent upgrades an agent request to a WebSocket connection.
-// agentID must be verified before calling this.
-func (h *Hub) HandleAgent(w http.ResponseWriter, r *http.Request, agentID string) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		OriginPatterns: []string{"*"},
-	})
-	if err != nil {
-		h.log.Warn("WebSocket upgrade failed (agent)", zap.Error(err))
-		return
-	}
-
-	c := &client{
-		kind:    KindAgent,
-		agentID: agentID,
-		send:    make(chan []byte, 64),
-		conn:    conn,
-	}
-
-	h.register(c)
-	defer h.unregister(c)
-
-	h.log.Info("agent WebSocket connected", zap.String("agent_id", agentID))
-	h.serveClient(r.Context(), c)
-	h.log.Info("agent WebSocket disconnected", zap.String("agent_id", agentID))
-}
-
-// serveClient runs the send/receive loop for a connected client.
 func (h *Hub) serveClient(ctx context.Context, c *client) {
 	// Read loop — runs in a separate goroutine so we can simultaneously send.
 	// nhooyr.io/websocket requires an active reader to process control frames

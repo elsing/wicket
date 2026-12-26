@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -235,10 +236,8 @@ func (c *Config) Validate() error {
 	}
 
 	// Critical: admin portal must never be publicly exposed.
-	if strings.HasPrefix(c.Admin.BindAddr, "0.0.0.0") {
-		errs = append(errs, errors.New(
-			"admin.bind_addr must not bind to 0.0.0.0 — the admin portal must never be publicly exposed",
-		))
+	if err := checkPrivateBind(c.Admin.BindAddr); err != nil {
+		errs = append(errs, fmt.Errorf("admin.bind_addr: %w — the admin portal must never be publicly exposed", err))
 	}
 
 	if c.Security.MaxLoginAttempts < 1 {
@@ -315,4 +314,36 @@ func defaults() *Config {
 			Format: "json",
 		},
 	}
+}
+// ExternalOrigins returns the scheme://host origins of the public and admin
+// portals' external URLs, for CSRF and WebSocket origin checks behind a proxy
+// that rewrites Host.
+func (c *Config) ExternalOrigins() []*url.URL {
+	var out []*url.URL
+	for _, raw := range []string{c.Server.ExternalURL, c.Admin.ExternalURL} {
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			out = append(out, &url.URL{Scheme: u.Scheme, Host: u.Host})
+		}
+	}
+	return out
+}
+
+// checkPrivateBind rejects listen addresses that aren't loopback or private:
+// "0.0.0.0:9090", ":9090" and "[::]:9090" all listen on every interface.
+func checkPrivateBind(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("%q must be an IP address or localhost", host)
+	}
+	if !ip.IsLoopback() && !ip.IsPrivate() {
+		return fmt.Errorf("%q is not a loopback or private address", host)
+	}
+	return nil
 }

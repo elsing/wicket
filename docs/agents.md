@@ -15,6 +15,12 @@ generates its WireGuard keypair server-side, and returns a one-time bearer
 token — copy the token now, it's bcrypt-hashed at rest and isn't shown
 again. If you lose it, revoke and re-register.
 
+Tokens look like `<agent-id>.<secret>`, so the core checks a single hash
+per connection attempt. Tokens issued before this format still work but
+cost one bcrypt check per active agent; re-register those agents when
+convenient. **Revoking or deleting** an agent drops its live connection
+immediately, and its reconnects are refused.
+
 Generating the keypair server-side (rather than letting the agent generate
 its own) means the agent's public key — and every device config that
 embeds it as an `Endpoint` — stays stable even if you wipe and reinstall
@@ -31,6 +37,12 @@ without it, see [Access control](#access-control-and-forwarding)):
 curl -fsSL https://your-wicket-server/agent/install.sh -o install-agent.sh
 sudo bash install-agent.sh
 ```
+
+The server URL must be `wss://`: the token goes up and the agent's
+WireGuard private key comes down that connection. The agent refuses
+`ws://` unless started with `-allow-insecure`. The install script asks
+before setting that, and on update adds it to existing `ws://` installs
+(with a warning) so they keep running.
 
 Don't pipe directly to `bash` — the script reads prompts from the terminal
 (token, WebSocket URL, interface name, listen port), which a pipe breaks.
