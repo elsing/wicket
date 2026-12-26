@@ -5,6 +5,9 @@ FROM golang:1.26-alpine AS builder
 # this stage is built once per platform in --platforms.
 ARG TARGETOS
 ARG TARGETARCH
+# Reported by agents on connect (server log "agent ready ... version").
+# CI passes `git describe`; local builds show "dev".
+ARG VERSION=dev
 
 RUN apk add --no-cache git
 
@@ -23,7 +26,7 @@ RUN go tool templ generate && \
     mkdir /agents && \
     for t in amd64 arm64 arm; do \
       CGO_ENABLED=0 GOOS=linux GOARCH=$t GOARM=6 \
-      go build -ldflags="-s -w" -o /agents/wicket-agent-$t ./cmd/wicket-agent || exit 1; \
+      go build -ldflags="-s -w -X main.version=$VERSION" -o /agents/wicket-agent-$t ./cmd/wicket-agent || exit 1; \
     done
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────

@@ -8,7 +8,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -69,8 +68,9 @@ func NewHandler(
 	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.RealIP)
+	r.Use(RealIP(ParseTrustedProxies(cfg.Server.TrustedProxies)))
 	r.Use(middleware.RequestID)
+	r.Use(SecurityHeaders)
 	r.Use(middleware.Recoverer)
 	r.Use(httprate.LimitByIP(
 		cfg.Security.RateLimitRequests,
@@ -316,6 +316,10 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Use background context so a browser redirect/cancel does not abort the DB write.
 	result, err := h.svc.HandleLogin(context.Background(), claims.Sub, claims.Email, claims.Name, clientIP(r))
+	if errors.Is(err, core.ErrUserDisabled) {
+		http.Error(w, "your account has been disabled — contact an administrator", http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		h.log.Error("handling login", zap.String("email", claims.Email), zap.Error(err))
 		http.Error(w, "login failed", http.StatusInternalServerError)
@@ -633,23 +637,4 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-func clientIP(r *http.Request) string {
-	// X-Real-IP is set by Nginx/Traefik to the single real client IP.
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return strings.TrimSpace(ip)
-	}
-	// X-Forwarded-For may be a comma-separated chain: client, proxy1, proxy2
-	// Take only the first (leftmost) value which is the original client.
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if idx := strings.Index(xff, ","); idx != -1 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return strings.TrimSpace(xff)
-	}
-	// Fall back to direct connection IP, strip port if present.
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
+func clientIP(r *http.Request) string { return ClientIP(r) }

@@ -17,6 +17,13 @@ server:
   socket_path: /var/run/wicket/core.sock
   external_url: https://vpn.example.com
   environment: production   # production | development
+  # Reverse proxies (IPs or CIDRs) allowed to set X-Forwarded-For / X-Real-IP /
+  # X-Forwarded-Host / X-Forwarded-Proto. From anyone else these headers are
+  # ignored. REQUIRED behind a proxy, otherwise every user shares the proxy's
+  # IP for rate limiting and audit logs.
+  trusted_proxies: []
+  #   - 127.0.0.1
+  #   - 172.16.0.0/12
 
 db:
   dsn: "postgres://wicket:yourpassword@localhost:5432/wicket?sslmode=disable"

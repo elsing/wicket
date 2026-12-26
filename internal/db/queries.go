@@ -61,7 +61,6 @@ func (d *DB) UpsertUser(ctx context.Context, sub, email, displayName string) (*U
 		ON CONFLICT(oidc_sub) DO UPDATE SET
 			email         = excluded.email,
 			display_name  = excluded.display_name,
-			is_active = TRUE,
 			updated_at    = excluded.updated_at,
 			last_login_at = excluded.last_login_at
 	`, newID(), sub, email, displayName, now, now, now)
@@ -84,6 +83,18 @@ func (d *DB) ListUsers(ctx context.Context) ([]*User, error) {
 }
 
 // SetUserAdmin sets the is_admin flag. Uses 1/0 explicitly for SQLite compatibility.
+// SetUserActive enables or disables a user account.
+func (d *DB) SetUserActive(ctx context.Context, userID string, active bool) error {
+	res, err := d.sql.ExecContext(ctx, `UPDATE users SET is_active = $1, updated_at = NOW() WHERE id = $2`, active, userID)
+	if err != nil {
+		return fmt.Errorf("setting active flag: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("user not found")
+	}
+	return nil
+}
+
 func (d *DB) SetUserAdmin(ctx context.Context, userID string, admin bool) error {
 	result, err := d.sql.ExecContext(ctx,
 		`UPDATE users SET is_admin = $1 WHERE id = $2`, admin, userID)

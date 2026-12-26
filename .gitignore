@@ -23,3 +23,6 @@ config.yaml
 # Go
 vendor/
 *.patch
+
+# Locally built agent binaries
+/wicket-agent-*

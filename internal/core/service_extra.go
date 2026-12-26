@@ -126,3 +126,39 @@ func (s *Service) VerifyAgentToken(ctx context.Context, token string) (*db.Agent
 
 	return nil, fmt.Errorf("invalid agent token")
 }
+
+// TriggerReconcile schedules an immediate reconcile pass (e.g. after route
+// changes, so the forwarding ACL and agent peers update without waiting).
+func (s *Service) TriggerReconcile() {
+	if s.reconciler != nil {
+		s.reconciler.Trigger()
+	}
+}
+
+// SetUserActive enables or disables a user. Disabling revokes every active VPN
+// session of the user's devices immediately; the user can't log in again and
+// auto-renew / always-connected sessions are not restored (ActivateSession
+// refuses disabled owners) until an admin re-enables them.
+func (s *Service) SetUserActive(ctx context.Context, userID string, active bool, actorID, ip string) error {
+	if err := s.db.SetUserActive(ctx, userID, active); err != nil {
+		return err
+	}
+	event := db.AuditEventUserEnabled
+	if !active {
+		event = db.AuditEventUserDisabled
+		devices, err := s.db.ListDevicesByUser(ctx, userID)
+		if err != nil {
+			return fmt.Errorf("listing devices: %w", err)
+		}
+		for _, dev := range devices {
+			if sess, err := s.db.GetActiveSessionForDevice(ctx, dev.ID); err == nil && sess != nil {
+				if err := s.RevokeSession(ctx, sess.ID, actorID, ip, true); err != nil {
+					s.log.Warn("disable user: revoking session", zap.String("device", dev.Name), zap.Error(err))
+				}
+			}
+		}
+	}
+	s.WriteAdminAuditLog(ctx, actorID, event, ip, db.AuditMeta("user_id", userID))
+	s.TriggerReconcile()
+	return nil
+}

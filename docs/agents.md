@@ -24,7 +24,8 @@ to change it deliberately.
 ## 2. Install on the remote host
 
 On the remote machine (needs root, a Linux box with the `wireguard` kernel
-module, and `NET_ADMIN`):
+module, `NET_ADMIN`, and **`iptables`**; the script refuses to install
+without it, see [Access control](#access-control-and-forwarding)):
 
 ```bash
 curl -fsSL https://your-wicket-server/agent/install.sh -o install-agent.sh
@@ -40,10 +41,15 @@ AGENT_TOKEN=xxx WICKET_SERVER=wss://your-wicket-server/agent/connect \
   WG_IFACE=wg1 WG_PORT=51820 sudo bash install-agent.sh
 ```
 
-The script downloads the `wicket-agent` binary from the core
-(`/agent/download`), generates a local WireGuard keypair as a bootstrap
-placeholder, and installs a `systemd` unit that runs it with
-`Restart=always`. That local key is superseded immediately on first
+The script detects the host architecture (amd64, arm64, or 32-bit arm
+for older Raspberry Pis), downloads the matching `wicket-agent` binary from
+the core (`/agent/download?arch=…`), checks it runs, generates a local
+WireGuard keypair as a bootstrap placeholder, and installs a `systemd` unit
+that runs it with `Restart=always`.
+
+The token and private key go in `/etc/wicket-agent.env` (mode 600), loaded
+via `EnvironmentFile=`, **not** on the command line: process arguments are
+readable by every local user through `ps`. That local key is superseded immediately on first
 connect: the core sends the agent's *real* (server-generated) private key
 in the first `sync` message, and the agent reconfigures its interface with
 that instead.
@@ -54,8 +60,23 @@ journalctl -u wicket-agent -f
 sudo wicket-agent remove   # uninstall
 ```
 
-Re-running the install script on a host that already has it just updates
-the binary and restarts the service, keeping the existing key and config.
+### Updating and reconfiguring
+
+Update the **core first** (each core image carries agent binaries for all
+architectures), then re-run the install script on each agent host:
+
+- Answer **Y** to update: the binary is replaced (only if the new one runs)
+  and the service restarted; token, key and settings are kept. Installs
+  made before the secrets file existed are migrated automatically: the
+  token and key are moved from `ExecStart` into `/etc/wicket-agent.env`.
+- Answer **n** (or pass `AGENT_TOKEN=…`) to reconfigure: prompts again and
+  rewrites the unit.
+- A host with a working binary but no service yet (e.g. a hand-built
+  binary) keeps that binary and goes straight to configuration.
+
+The connected agent's version is logged on the core (`agent ready …
+version`). Images built by CI report `git describe`; local builds report
+`dev`.
 
 ## 3. Point a group at it
 
@@ -66,25 +87,45 @@ sets `endpoint_override`, generated client configs point at that endpoint
 instead of the core's; otherwise they use the agent's own `endpoint` field
 (set when registering the agent).
 
-## Routing and forwarding
+## Access control and forwarding
 
-The agent only creates the WireGuard interface and manages peers; peers
-are routed by their AllowedIPs. **It does not configure NAT or any
-iptables rules.** Traffic leaves the agent host with the client's VPN
-address as its source.
+Group routes are enforced **on the agent (and core), not by the client**.
+The `AllowedIPs` in a client's `.conf` only decide what the client sends
+into the tunnel; anyone can edit their own config. What a device can
+actually reach is decided by an iptables chain, `WICKET-<iface>`, that
+`FORWARD -i <iface>` jumps to first:
 
-- **IPv4 forwarding** is required. On startup the agent enables it
-  (`/proc/sys/net/ipv4/ip_forward`) and persists it by writing
-  `/etc/sysctl.d/99-wicket-agent.conf` (`net.ipv4.ip_forward = 1`). It
-  logs a warning if either step fails (e.g. read-only filesystem). It
-  never overwrites an existing copy of that file.
-- **Return route:** because there is no NAT, hosts on the agent's LAN must
-  send traffic for the VPN pool back via the agent host (a static route on
-  your router, or the agent host as default gateway).
-- **Firewall:** if the host's FORWARD policy is DROP (Docker, ufw), allow
-  forwarding for the WireGuard interface yourself, e.g.
-  `iptables -A FORWARD -i wg1 -j ACCEPT` and `-o wg1`.
-- IPv6 forwarding is not configured.
+- each device may forward only to its own routes (its group's routes, or
+  its device-level override); for an *excluded* route, everything except
+  that range;
+- traffic between VPN clients is dropped;
+- everything else is dropped, and a device with no routes can reach only
+  the WireGuard host itself.
+
+The chain is rebuilt atomically (`iptables-restore`) on every sync and peer
+change, and installed empty (deny all) at agent startup before the first
+sync. Each WireGuard peer is given only its own `/32` as AllowedIPs, so a
+client cannot send packets from any other source address.
+
+**No NAT** is configured. Traffic leaves the agent host with the client's
+VPN address as its source, so:
+
+- **IPv4 forwarding** is required. The agent enables it at startup and
+  persists it in `/etc/sysctl.d/99-wicket-agent.conf` (never overwriting an
+  existing copy), and logs a warning if either step fails.
+- **Return route:** hosts on the agent's LAN must route the agent's VPN pool
+  back via the agent host (a static route on your router, or the agent host
+  as their default gateway).
+- **Replies** to clients are allowed by a `FORWARD -o <iface> … ESTABLISHED,RELATED
+  -j ACCEPT` rule the agent adds, so this works even where the FORWARD
+  policy is DROP (Docker, ufw). LAN hosts *initiating* connections to VPN
+  clients is not allowed by default; add `iptables -A FORWARD -o wg1 -j
+  ACCEPT` yourself if you need it.
+- IPv6 is not forwarded.
+
+Check the rules with `sudo iptables -L WICKET-wg1 -n -v`. If they're
+missing, look for `ERROR: applying forwarding ACL` in `journalctl -u
+wicket-agent`.
 
 ## Rotating an agent's key
 
@@ -120,4 +161,5 @@ configs.
 - `config.yaml`'s `agent:` section (`core_url`, `token`, `core_timeout`) is
   **not used** by `wicket-agent` — see the note in
   [configuration.md](configuration.md#agent-section). Configure agents via
-  the install script / systemd unit flags, not the config file.
+  the install script, the systemd unit flags and `/etc/wicket-agent.env`
+  (`WICKET_AGENT_TOKEN`, `WICKET_AGENT_PRIVATE_KEY`), not the config file.

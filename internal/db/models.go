@@ -232,6 +232,8 @@ type AuditLog struct {
 const (
 	AuditEventUserLogin   = "user.login"
 	AuditEventUserCreated = "user.created"
+	AuditEventUserDisabled = "user.disabled"
+	AuditEventUserEnabled  = "user.enabled"
 
 	AuditEventDeviceCreated  = "device.created"
 	AuditEventDeviceApproved = "device.approved"
@@ -274,4 +276,17 @@ type LocalAdmin struct {
 	Username     string    `db:"username"`
 	PasswordHash string    `db:"password_hash"`
 	CreatedAt    time.Time `db:"created_at"`
+}
+
+// SplitRouteCIDRs splits routes into the CIDRs a device may reach and the ones
+// excluded from its full tunnel (see Route.IsExcluded).
+func SplitRouteCIDRs(routes []*Route) (allowed, excluded []string) {
+	for _, r := range routes {
+		if r.IsExcluded {
+			excluded = append(excluded, r.CIDR)
+		} else {
+			allowed = append(allowed, r.CIDR)
+		}
+	}
+	return allowed, excluded
 }

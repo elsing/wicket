@@ -14,9 +14,7 @@ templ AdminLayout(title string, session *portal.SessionData, activeNav string) {
 		<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 		<title>{ title } — Wicket Admin</title>
 		<link rel="icon" type="image/svg+xml" href="/static/favicon.svg"/>
-		<link rel="preconnect" href="https://fonts.googleapis.com"/>
-		<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"/>
-		<script src="https://unpkg.com/htmx.org@2.0.0/dist/htmx.min.js" defer></script>
+		<script src="/static/js/vendor/htmx.min.js" defer></script>
 		<link rel="stylesheet" href="/static/css/admin.css"/>
 	</head>
 	<body>
@@ -627,6 +625,16 @@ templ UserRow(u *db.User) {
 					hx-post={ "/users/" + u.ID + "/toggle-admin" }
 					hx-target={ "#user-" + u.ID } hx-swap="outerHTML">Remove Admin</button>
 			}
+			if u.IsActive {
+				<button class="btn btn-sm btn-ghost"
+					hx-post={ "/users/" + u.ID + "/toggle-active" }
+					hx-confirm={ "Disable " + u.Email + "? All of their VPN sessions end now and they can't log in until re-enabled." }
+					hx-target={ "#user-" + u.ID } hx-swap="outerHTML">Disable</button>
+			} else {
+				<button class="btn btn-sm btn-outline"
+					hx-post={ "/users/" + u.ID + "/toggle-active" }
+					hx-target={ "#user-" + u.ID } hx-swap="outerHTML">Enable</button>
+			}
 		</td>
 	</tr>
 }
@@ -1097,8 +1105,6 @@ templ AdminLocalLoginPage(errorMsg string) {
 		<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 		<title>Wicket Admin — Sign in</title>
 		<link rel="icon" type="image/svg+xml" href="/static/favicon.svg"/>
-		<link rel="preconnect" href="https://fonts.googleapis.com"/>
-		<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"/>
 		<link rel="stylesheet" href="/static/css/admin.css"/>
 	</head>
 	<body>

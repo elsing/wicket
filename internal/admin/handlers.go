@@ -91,8 +91,9 @@ func NewHandler(
 	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.RealIP)
+	r.Use(portal.RealIP(portal.ParseTrustedProxies(cfg.Server.TrustedProxies)))
 	r.Use(middleware.RequestID)
+	r.Use(portal.SecurityHeaders)
 	r.Use(middleware.Recoverer)
 
 	r.Handle("/static/*", http.StripPrefix("/static/", noCacheHeaders(http.FileServer(http.Dir("web/admin/static")))))
@@ -149,6 +150,7 @@ func NewHandler(
 
 		r.Get("/users", h.handleUsers)
 		r.Post("/users/{userID}/toggle-admin", h.handleToggleAdmin)
+		r.Post("/users/{userID}/toggle-active", h.handleToggleActive)
 		r.Post("/users/{userID}/assign-group", h.handleAssignGroup)
 
 		r.Get("/groups", h.handleGroups)
@@ -247,6 +249,10 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// Use background context — browser redirects during OIDC callback cancel the request
 	// context, which would abort the DB write mid-upsert.
 	result, err := h.svc.HandleLogin(context.Background(), claims.Sub, claims.Email, claims.Name, clientIP(r))
+	if errors.Is(err, core.ErrUserDisabled) {
+		http.Error(w, "forbidden: account disabled", http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		h.log.Error("admin: handling login", zap.Error(err))
 		http.Error(w, "login failed", http.StatusInternalServerError)
@@ -543,6 +549,33 @@ func (h *Handler) handleToggleAdmin(w http.ResponseWriter, r *http.Request) {
 	UserRow(updated).Render(r.Context(), w) //nolint:errcheck
 }
 
+// handleToggleActive disables or re-enables a user. Disabling revokes all of
+// their VPN sessions and blocks future logins (see Service.SetUserActive).
+func (h *Handler) handleToggleActive(w http.ResponseWriter, r *http.Request) {
+	sess := portal.SessionFromContext(r.Context())
+	userID := chi.URLParam(r, "userID")
+	if userID == sess.UserID {
+		http.Error(w, "you cannot disable your own account", http.StatusBadRequest)
+		return
+	}
+	user, err := h.svc.DB().GetUserByID(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	if err := h.svc.SetUserActive(r.Context(), userID, !user.IsActive, sess.UserID, clientIP(r)); err != nil {
+		h.serverError(w, "updating user", err)
+		return
+	}
+	updated, err := h.svc.DB().GetUserByID(r.Context(), userID)
+	if err != nil {
+		h.serverError(w, "internal error", err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	UserRow(updated).Render(r.Context(), w) //nolint:errcheck
+}
+
 func (h *Handler) handleAssignGroup(w http.ResponseWriter, r *http.Request) {
 	userID := chi.URLParam(r, "userID")
 	if err := r.ParseForm(); err != nil {
@@ -748,6 +781,7 @@ func (h *Handler) handleAssignGroupRoute(w http.ResponseWriter, r *http.Request)
 		h.serverError(w, "internal error", err)
 		return
 	}
+	h.svc.TriggerReconcile() // re-apply the forwarding ACL now
 	h.renderGroupCard(w, r, groupID)
 }
 
@@ -757,6 +791,7 @@ func (h *Handler) handleRemoveGroupRoute(w http.ResponseWriter, r *http.Request)
 		h.serverError(w, "internal error", err)
 		return
 	}
+	h.svc.TriggerReconcile() // re-apply the forwarding ACL now
 	h.renderGroupCard(w, r, groupID)
 }
 
@@ -794,6 +829,7 @@ func (h *Handler) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "internal error", err)
 		return
 	}
+	h.svc.TriggerReconcile() // re-apply the forwarding ACL now
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -1081,19 +1117,4 @@ func (h *Handler) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func clientIP(r *http.Request) string {
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return strings.TrimSpace(ip)
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if idx := strings.Index(xff, ","); idx != -1 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return strings.TrimSpace(xff)
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
+func clientIP(r *http.Request) string { return portal.ClientIP(r) }

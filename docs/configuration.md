@@ -31,6 +31,46 @@ variable always overrides whatever is in the file:
 be at least 32 bytes — `Validate()` rejects shorter values. Generate them with
 `openssl rand -hex 32`.
 
+## Behind a reverse proxy: `server.trusted_proxies`
+
+Wicket uses the client IP for rate limiting (including the local-admin
+login limit), audit logs, and OIDC callback URLs (`X-Forwarded-Host` /
+`-Proto`). Forwarded headers are honoured **only** from addresses listed in
+`server.trusted_proxies`; from anyone else they're stripped, so a client
+connecting directly can't spoof its IP or host.
+
+List the IP (or CIDR) your proxy connects to Wicket *from*, as Wicket sees
+it: `127.0.0.1` for a proxy on the same host, the Docker bridge range for a
+containerised proxy, the tunnel address for a remote one. If it's wrong,
+Wicket logs `ignoring X-Forwarded-For/X-Real-IP from untrusted <ip>` once
+at startup traffic, and every user appears as the proxy's IP (so all of
+them share one rate-limit bucket). With several proxies in a chain, list
+them all: the client is the rightmost `X-Forwarded-For` hop that isn't a
+trusted proxy.
+
+## Access control
+
+Group routes are enforced on the server by a per-device iptables chain
+(`WICKET-<interface>`), rebuilt on every reconcile pass and immediately
+after route changes. A client's `.conf` `AllowedIPs` only affects what it
+routes into the tunnel; editing it gains nothing. VPN clients can't reach
+each other. Agents enforce the same rules on their own hosts; see
+[agents.md](agents.md#access-control-and-forwarding).
+
+What the ACL does **not** cover is the Wicket host itself (`INPUT`):
+every VPN client can reach services listening on the server's VPN address,
+the admin portal included if `admin.bind_addr` is that address. Bind
+anything that VPN users shouldn't reach to `127.0.0.1`.
+
+## Disabling users
+
+**Users → Disable** in the admin portal immediately revokes all of the
+user's VPN sessions, blocks portal and admin logins, and stops auto-renew
+and always-connected sessions from being restored. Logging in through the
+IdP doesn't re-enable the account; only **Enable** does. Disable users here
+as well as in the IdP: disabling them only in the IdP leaves existing VPN
+sessions running until they expire.
+
 ## Admin portal is intentionally locked down
 
 `admin.bind_addr` is validated at startup to reject anything starting with

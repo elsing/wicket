@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -36,6 +37,10 @@ type ServerConfig struct {
 	ExternalURL string `yaml:"external_url"`
 	// Environment is "production" or "development". Controls cookie Secure flag.
 	Environment string `yaml:"environment"`
+	// TrustedProxies lists reverse proxy IPs/CIDRs whose X-Forwarded-For /
+	// X-Real-IP / X-Forwarded-Host / X-Forwarded-Proto headers are honoured.
+	// From anyone else those headers are ignored. Empty = trust no one.
+	TrustedProxies []string `yaml:"trusted_proxies"`
 }
 
 // DBConfig holds database connection settings.
@@ -222,6 +227,12 @@ func (c *Config) Validate() error {
 	minLen(c.Public.SessionSecret, "public.session_secret", 32)
 	minLen(c.Admin.HMACSecret, "admin.hmac_secret", 32)
 	minLen(c.Admin.SessionSecret, "admin.session_secret", 32)
+
+	for _, p := range c.Server.TrustedProxies {
+		if _, _, err := net.ParseCIDR(p); err != nil && net.ParseIP(p) == nil {
+			errs = append(errs, fmt.Errorf("server.trusted_proxies: %q is not an IP or CIDR", p))
+		}
+	}
 
 	// Critical: admin portal must never be publicly exposed.
 	if strings.HasPrefix(c.Admin.BindAddr, "0.0.0.0") {

@@ -1,0 +1,9 @@
+# Keep secrets and local artefacts out of the build context
+.env
+config.yaml
+data/
+.git
+.claude
+*.patch
+/wicket
+/wicket-agent-*

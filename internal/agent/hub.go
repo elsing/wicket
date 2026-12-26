@@ -316,23 +316,22 @@ func BuildSyncPayload(ctx context.Context, database *db.DB, agentID, wgInterface
 			if err != nil || dev.GroupID != g.ID || !dev.IsApproved || !dev.IsActive {
 				continue
 			}
+			if owner, err := database.GetUserByID(ctx, dev.UserID); err != nil || !owner.IsActive {
+				continue
+			}
 			if seen[dev.PublicKey] {
 				continue
 			}
 			seen[dev.PublicKey] = true
 
-			routes, err := database.ListRoutesForDevice(ctx, dev.ID)
-			allowedIPs := []string{dev.AssignedIP + "/32"}
-			if err == nil {
-				for _, r := range routes {
-					allowedIPs = append(allowedIPs, r.CIDR)
-				}
-			}
+			routes, _ := database.ListRoutesForDevice(ctx, dev.ID)
+			allowedIPs, excludedIPs := db.SplitRouteCIDRs(routes)
 
 			peers = append(peers, PeerConfig{
-				PublicKey:  dev.PublicKey,
-				AssignedIP: dev.AssignedIP + "/32",
-				AllowedIPs: allowedIPs,
+				PublicKey:   dev.PublicKey,
+				AssignedIP:  dev.AssignedIP + "/32",
+				AllowedIPs:  allowedIPs,
+				ExcludedIPs: excludedIPs,
 				DeviceID:   dev.ID,
 				DeviceName: dev.Name,
 				ExpiresAt:  s.ExpiresAt,

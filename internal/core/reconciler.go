@@ -36,6 +36,7 @@ type AgentPeer struct {
 	PublicKey  string    `json:"public_key"`
 	AssignedIP string    `json:"assigned_ip"`
 	AllowedIPs []string  `json:"allowed_ips"`
+	ExcludedIPs []string `json:"excluded_ips,omitempty"`
 	DeviceID   string    `json:"device_id"`
 	DeviceName string    `json:"device_name,omitempty"`
 	ExpiresAt  time.Time `json:"expires_at,omitempty"`
@@ -139,6 +140,7 @@ func (r *Reconciler) pass() {
 	r.removeExpiredPeers(ctx)
 	r.restoreAlwaysConnectedSessions(ctx)
 	r.ensureActivePeers(ctx)
+	r.applyForwardACL(ctx)
 	r.sampleMetrics(ctx)
 	r.pruneMetrics(ctx)
 
@@ -171,13 +173,14 @@ func (r *Reconciler) removeExpiredPeers(ctx context.Context) {
 		JOIN users u ON u.id = d.user_id
 		WHERE d.is_approved = TRUE
 		  AND d.is_active = TRUE
-		  AND d.always_connected = FALSE
-		  AND NOT EXISTS (
-		      SELECT 1 FROM sessions s
-		      WHERE s.device_id = d.id
-		        AND s.status = 'active'
-		        AND s.expires_at > $1
-		  )
+		  AND (u.is_active = FALSE OR (
+		      d.always_connected = FALSE
+		      AND NOT EXISTS (
+		          SELECT 1 FROM sessions s
+		          WHERE s.device_id = d.id
+		            AND s.status = 'active'
+		            AND s.expires_at > $1
+		      )))
 	`, time.Now().UTC())
 	if err != nil {
 		r.log.Error("reconciler: querying peers to remove", zap.Error(err))
@@ -326,6 +329,7 @@ func (r *Reconciler) ensureActivePeers(ctx context.Context) {
 		JOIN users u ON u.id = d.user_id
 		WHERE d.is_approved = TRUE
 		  AND d.is_active = TRUE
+		  AND u.is_active = TRUE
 		  AND EXISTS (
 		      SELECT 1 FROM sessions s
 		      WHERE s.device_id = d.id
@@ -356,14 +360,12 @@ func (r *Reconciler) ensureActivePeers(ctx context.Context) {
 		if r.agentHub != nil && devErr == nil {
 			if agentIDs := r.getGroupAgentIDs(ctx, dev.GroupID); len(agentIDs) > 0 {
 				routes, _ := r.db.ListRoutesForDevice(ctx, deviceID)
-				allowedIPs := []string{assignedIP + "/32"}
-				for _, rt := range routes {
-					allowedIPs = append(allowedIPs, rt.CIDR)
-				}
+				allowedIPs, excludedIPs := db.SplitRouteCIDRs(routes)
 				r.agentHub.SendPeerAdd(agentIDs, AgentPeer{
-					PublicKey:  publicKey,
-					AssignedIP: assignedIP + "/32",
-					AllowedIPs: allowedIPs,
+					PublicKey:   publicKey,
+					AssignedIP:  assignedIP + "/32",
+					AllowedIPs:  allowedIPs,
+					ExcludedIPs: excludedIPs,
 					DeviceID:   deviceID,
 					DeviceName: dev.Name,
 					ExpiresAt:  expiresAt,
@@ -423,45 +425,57 @@ func (r *Reconciler) getGroupAgentIDs(ctx context.Context, groupID string) []str
 	return groupAgentMap[groupID]
 }
 
-// buildPeerConfig constructs a wireguard.PeerConfig for a device.
-// Uses device-level subnet overrides if present, otherwise falls back to group subnets.
-func (r *Reconciler) buildPeerConfig(ctx context.Context, deviceID, publicKey, assignedIP string) (*wireguard.PeerConfig, error) {
-	subnets, err := r.db.ListRoutesForDevice(ctx, deviceID)
-	if err != nil {
-		return nil, fmt.Errorf("listing subnets: %w", err)
-	}
-
-	allowedIPs := make([]net.IPNet, 0, len(subnets)+1)
-	for _, s := range subnets {
-		_, ipNet, err := net.ParseCIDR(s.CIDR)
-		if err != nil {
-			r.log.Warn("skipping invalid subnet CIDR", zap.String("cidr", s.CIDR), zap.Error(err))
-			continue
-		}
-		allowedIPs = append(allowedIPs, *ipNet)
-	}
-
-	// Fall back to VPN subnet so the peer can at least reach the server.
-	if len(allowedIPs) == 0 {
-		_, vpnNet, err := net.ParseCIDR(r.svc.cfg.WireGuard.Address)
-		if err == nil {
-			allowedIPs = append(allowedIPs, *vpnNet)
-		}
-	}
-
-	ip := net.ParseIP(assignedIP)
+// buildPeerConfig constructs a wireguard.PeerConfig for a device. Routes are
+// not part of it: they're enforced by applyForwardACL.
+func (r *Reconciler) buildPeerConfig(_ context.Context, _, publicKey, assignedIP string) (*wireguard.PeerConfig, error) {
+	ip := net.ParseIP(assignedIP).To4()
 	if ip == nil {
 		return nil, fmt.Errorf("invalid assigned IP %q", assignedIP)
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
+	return &wireguard.PeerConfig{PublicKey: publicKey, AssignedIP: ip}, nil
+}
 
-	return &wireguard.PeerConfig{
-		PublicKey:  publicKey,
-		AssignedIP: ip,
-		AllowedIPs: allowedIPs,
-	}, nil
+// applyForwardACL rebuilds the local forwarding ACL so each device can only
+// reach its own routes (see wireguard.ApplyForwardACL). Devices of disabled
+// users or disabled/unapproved devices get no rules, so forward nothing.
+func (r *Reconciler) applyForwardACL(ctx context.Context) {
+	rows, err := r.db.SQL().QueryContext(ctx, `
+		SELECT d.id, d.assigned_ip
+		FROM devices d
+		JOIN users u ON u.id = d.user_id
+		WHERE d.is_approved = TRUE AND d.is_active = TRUE AND u.is_active = TRUE
+	`)
+	if err != nil {
+		r.log.Error("reconciler: querying devices for forwarding ACL", zap.Error(err))
+		return
+	}
+	type devIP struct{ id, ip string }
+	var devs []devIP
+	for rows.Next() {
+		var d devIP
+		if err := rows.Scan(&d.id, &d.ip); err == nil {
+			devs = append(devs, d)
+		}
+	}
+	rows.Close()
+
+	peers := make([]wireguard.PeerConfig, 0, len(devs))
+	for _, d := range devs {
+		routes, err := r.db.ListRoutesForDevice(ctx, d.id)
+		if err != nil {
+			r.log.Warn("reconciler: listing routes for ACL", zap.String("device_id", d.id), zap.Error(err))
+			continue // no rules = no access for this device
+		}
+		allowed, excluded := db.SplitRouteCIDRs(routes)
+		peers = append(peers, wireguard.PeerConfig{
+			AssignedIP:  net.ParseIP(d.ip),
+			AllowedIPs:  wireguard.ParseCIDRs(allowed),
+			ExcludedIPs: wireguard.ParseCIDRs(excluded),
+		})
+	}
+	if err := wireguard.ApplyForwardACL(r.svc.cfg.WireGuard.Interface, peers); err != nil {
+		r.log.Error("reconciler: applying forwarding ACL", zap.Error(err))
+	}
 }
 
 // sampleMetrics reads stats from WireGuard and writes a snapshot per peer.

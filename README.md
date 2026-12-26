@@ -44,7 +44,11 @@ wg genkey | tee /tmp/wg-private.key        # → WICKET_WG_PRIVATE_KEY
 openssl rand -hex 32                        # → WICKET_PUBLIC_SESSION_SECRET
 openssl rand -hex 32                        # → WICKET_ADMIN_HMAC_SECRET
 openssl rand -hex 32                        # → WICKET_ADMIN_SESSION_SECRET
+openssl rand -hex 24                        # → POSTGRES_PASSWORD (also put it in db.dsn)
 ```
+
+Behind a reverse proxy, set `server.trusted_proxies` to the proxy's address
+(see [docs/configuration.md](docs/configuration.md#behind-a-reverse-proxy-servertrusted_proxies)).
 
 ### 4. Run
 
