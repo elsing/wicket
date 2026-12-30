@@ -21,7 +21,8 @@ config.yaml
 /var/run/wicket/
 
 # Go
-vendor/
+# Go module vendoring only. Anchored: plain "vendor/" also matched web/**/js/vendor
+/vendor/
 *.patch
 
 # Locally built agent binaries
